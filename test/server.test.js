@@ -46,11 +46,11 @@ async function request(path, options) {
   return { response, body: await response.json() };
 }
 
-async function createJob(url) {
+async function createJob(url, durationSeconds = 600) {
   return request("/api/jobs", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ url })
+    body: JSON.stringify({ url, durationSeconds })
   });
 }
 
@@ -80,12 +80,6 @@ test("supported public video URL families create pollable jobs", async () => {
   const urls = [
     "https://www.youtube.com/watch?v=AbCdEfGhI_0",
     "https://youtu.be/AbCdEfGhI_0",
-    "https://www.tiktok.com/@creator/video/123",
-    "https://www.facebook.com/watch/example",
-    "https://www.instagram.com/reel/example/",
-    "https://www.twitch.tv/videos/123",
-    "https://x.com/creator/status/123",
-    "https://twitter.com/creator/status/123",
     "https://media.example.test/gameplay.mp4?token=redacted",
     "https://media.ipv6.test/gameplay.mp4"
   ];
@@ -97,6 +91,25 @@ test("supported public video URL families create pollable jobs", async () => {
     assert.equal(job.response.status, 200, url);
     assert.equal(job.body.status, "uploaded", url);
     assert.equal(job.body.progress, 1, url);
+  }
+});
+
+test("platform downloads are disabled by default and YouTube needs a duration", async () => {
+  for (const url of [
+    "https://www.tiktok.com/@creator/video/123",
+    "https://www.facebook.com/watch/example",
+    "https://www.instagram.com/reel/example/",
+    "https://www.twitch.tv/videos/123",
+    "https://x.com/creator/status/123",
+    "https://twitter.com/creator/status/123"
+  ]) {
+    const { response, body } = await createJob(url);
+    assert.equal(response.status, 400, url);
+    assert.match(body.error, /dilarang ketentuan platform/);
+  }
+  for (const duration of [null, 0, 13 * 3600, "abc"]) {
+    const { response } = await createJob("https://youtu.be/AbCdEfGhI_0", duration);
+    assert.equal(response.status, 400, String(duration));
   }
 });
 
