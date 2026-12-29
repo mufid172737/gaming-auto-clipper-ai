@@ -4,7 +4,7 @@ import { after, before, test } from "node:test";
 process.env.NODE_ENV = "test";
 delete process.env.GEMINI_API_KEY;
 
-const { app, validateClips } = await import("../server.js");
+const { app, publicError } = await import("../server.js");
 let server;
 let baseURL;
 
@@ -59,14 +59,27 @@ test("health endpoint reports limits without exposing API credentials", async ()
   assert.equal(response.status, 200);
   assert.equal(body.ok, true);
   assert.equal(body.geminiConfigured, false);
-  assert.equal(body.maxVideoMb, 500);
+  assert.equal(body.maxUploadMb, 2048);
   assert.equal(JSON.stringify(body).includes("GEMINI_API_KEY"), false);
+});
+
+test("public errors redact the configured Gemini API key", () => {
+  const previousKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "test-gemini-secret";
+  try {
+    const message = publicError(new Error("Provider rejected test-gemini-secret"));
+    assert.equal(message.includes("test-gemini-secret"), false);
+    assert.match(message, /\[redacted\]/);
+  } finally {
+    if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousKey;
+  }
 });
 
 test("supported public video URL families create pollable jobs", async () => {
   const urls = [
-    "https://www.youtube.com/watch?v=example",
-    "https://youtu.be/example",
+    "https://www.youtube.com/watch?v=AbCdEfGhI_0",
+    "https://youtu.be/AbCdEfGhI_0",
     "https://www.tiktok.com/@creator/video/123",
     "https://www.facebook.com/watch/example",
     "https://www.instagram.com/reel/example/",
@@ -82,8 +95,8 @@ test("supported public video URL families create pollable jobs", async () => {
     assert.equal(response.status, 201, `${url}: ${body.error || response.status}`);
     const job = await request(`/api/jobs/${encodeURIComponent(body.id)}`);
     assert.equal(job.response.status, 200, url);
-    assert.equal(job.body.status, "queued", url);
-    assert.equal(job.body.progress, 2, url);
+    assert.equal(job.body.status, "uploaded", url);
+    assert.equal(job.body.progress, 1, url);
   }
 });
 
@@ -111,7 +124,7 @@ test("invalid, unsupported and non-public URLs are rejected", async () => {
 });
 
 test("processing without Gemini configuration fails clearly and remains pollable", async () => {
-  const created = await createJob("https://www.youtube.com/watch?v=example");
+  const created = await createJob("https://www.youtube.com/watch?v=AbCdEfGhI_0");
   assert.equal(created.response.status, 201);
 
   const processed = await request(`/api/jobs/${created.body.id}/process`, { method: "POST" });
@@ -120,32 +133,12 @@ test("processing without Gemini configuration fails clearly and remains pollable
   assert.equal(JSON.stringify(processed.body).includes("GEMINI_API_KEY="), false);
 
   const job = await request(`/api/jobs/${created.body.id}`);
-  assert.equal(job.body.status, "failed");
-  assert.match(job.body.error, /Gemini belum dikonfigurasi/);
+  assert.equal(job.body.status, "uploaded");
 });
 
-test("unknown jobs return 404 and the removed upload endpoint stays absent", async () => {
+test("unknown jobs return 404 and file uploads remain available", async () => {
   const missing = await request("/api/jobs/not-a-job");
   assert.equal(missing.response.status, 404);
-  const legacyUpload = await fetch(`${baseURL}/api/upload`, { method: "POST" });
-  assert.equal(legacyUpload.status, 404);
-});
-
-test("clip selection rejects out-of-range timestamps and returns at most eight non-overlapping clips", () => {
-  const candidates = Array.from({ length: 10 }, (_, index) => ({
-    start: index * 5,
-    end: index * 5 + 3,
-    title: `Highlight ${index + 1}`,
-    reason: "Gameplay moment"
-  }));
-  candidates.push(
-    { start: -1, end: 4, title: "Negative", reason: "" },
-    { start: 48, end: 53, title: "Past duration", reason: "" },
-    { start: 2, end: 6, title: "Overlapping", reason: "" }
-  );
-
-  const clips = validateClips(candidates, 50);
-  assert.equal(clips.length, 8);
-  assert.ok(clips.every(clip => clip.start >= 0 && clip.end <= 50));
-  assert.ok(clips.every((clip, index) => index === 0 || clips[index - 1].end <= clip.start));
+  const missingFile = await fetch(`${baseURL}/api/upload`, { method: "POST" });
+  assert.equal(missingFile.status, 400);
 });

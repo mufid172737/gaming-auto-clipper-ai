@@ -1,37 +1,36 @@
 # Gaming Auto Clipper AI
 
-Aplikasi web untuk memasukkan URL gameplay, mencari momen menarik dengan Gemini, dan mengunduh klip MP4 vertikal 1080 × 1920 (9:16) hasil pemotongan FFmpeg.
+Editor highlight gameplay berbasis Gemini untuk mengunggah video atau menganalisis tautan YouTube, TikTok, Facebook, Instagram, Twitch, X, dan URL MP4 langsung. Video dipindai dari awal sampai akhir dalam segmen ber-overlap, semua kandidat diberi skor, lalu kandidat terbaik dirender menjadi MP4 vertikal untuk Shorts, TikTok, dan Reels.
 
-## Fitur
+## Alur analisis
 
-- Menerima URL publik YouTube, TikTok, Facebook, Instagram, Twitch, X, dan URL langsung berakhiran `.mp4`. Keberhasilan bergantung pada dukungan yt-dlp, akses publik, dan pembatasan tiap platform; semua tautan tidak dijamin berfungsi.
-- Unduh dengan yt-dlp; URL HTTPS saja, pembatasan IP nonpublik pada URL dan setiap koneksi melalui proxy lokal, dan validasi ukuran serta durasi video.
-- Tidak menggunakan cookie login, tidak melewati DRM, dan tidak mengakali pembatasan akses platform.
-- Batas default 500 MB dan 3600 detik; dapat dikonfigurasi.
-- Analisis Gemini untuk kill/multi-kill, clutch, comeback, team fight, victory, momen intens, dan kejadian lucu.
-- Video MKV ditranscode ke MP4 sementara agar dapat dianalisis Gemini.
-- Maksimal delapan klip dengan timestamp yang divalidasi terhadap durasi video.
-- Konversi otomatis ke MP4 vertikal 1080 × 1920 dan tautan unduhan per klip.
-- File video sumber dan file Gemini sementara dihapus setelah pemrosesan; job dan hasil klip kedaluwarsa setelah 24 jam.
-- API key hanya dibaca di backend melalui `GEMINI_API_KEY`, tidak dikirim ke browser.
+1. Memvalidasi file atau URL video. Tautan harus HTTPS dan dari platform yang didukung atau berakhiran `.mp4`; kredensial, port khusus, alamat IP langsung, dan semua alamat IPv4/IPv6 nonpublik ditolak.
+2. Mengunduh sumber URL dengan `yt-dlp` melalui proxy egress terbatas ke HTTPS dan alamat publik, ke disk sementara; video tidak dimuat penuh ke RAM.
+3. Membaca durasi dan metadata dengan FFprobe.
+4. Membagi timeline menjadi segmen 300 detik dengan overlap 30 detik secara default. Semua waktu dari detik 0 sampai durasi terakhir mendapat cakupan.
+5. Mengirim setiap segmen ke Gemini secara bergantian. Video visual disampling 2 FPS dan audio disertakan; sampai dua kandidat berintensitas tinggi per segmen mendapat pemeriksaan fokus ulang pada 4 FPS.
+6. Memberi skor pada intensitas, kesulitan/keunikan, kejelasan, payoff, daya tarik, konteks mandiri, dan kualitas audio/visual.
+7. Menggabungkan kandidat duplikat lintas batas segmen, lalu meminta Gemini membandingkan daftar kandidat lengkap secara global dan memilih maksimal jumlah klip yang diminta.
+8. Merender H.264 + AAC MP4 1080 × 1920. Video sumber ditampilkan utuh di atas latar terisi blur agar aksi di tepi layar tidak terpotong.
+
+Progres dihitung dari persentase unduhan aktual, jumlah segmen yang selesai, dan jumlah klip yang benar-benar dirender. Jika segmen gagal, job ditandai gagal dan hasil tidak dinyatakan lengkap. Job dapat dilanjutkan; segmen yang sudah selesai dan kandidatnya disimpan ke disk lokal agar tidak perlu dianalisis ulang.
 
 ## Persyaratan
 
 - Node.js 20 atau lebih baru.
-- yt-dlp, FFmpeg dengan encoder `libx264` dan AAC, serta FFprobe.
-- API key Gemini dengan akses ke Gemini API dan pemrosesan file video.
+- FFmpeg dengan encoder `libx264` dan FFprobe.
+- `yt-dlp` versi 2026.12.12 (dipasang oleh Docker) untuk sumber URL; upload file tidak memerlukannya.
+- Gemini API key dan koneksi keluar ke Gemini Files API/model.
+- Disk writable untuk video, file segmen sementara, job, dan klip hasil.
 
-## Instalasi lokal
+## Menjalankan lokal
 
 ```sh
-npm install
-python3 -m venv .venv
-. .venv/bin/activate
-pip install yt-dlp
+npm ci
 cp .env.example .env
 ```
 
-Pasang FFmpeg/FFprobe dengan package manager sistem dan pastikan keduanya ada di `PATH`. Isi `GEMINI_API_KEY` di `.env`, lalu ekspor nilainya ke environment sebelum menjalankan aplikasi. Contoh shell Linux/macOS:
+Isi `GEMINI_API_KEY` di `.env`, lalu ekspor variabel:
 
 ```sh
 set -a
@@ -40,49 +39,58 @@ set +a
 npm start
 ```
 
-Di Windows PowerShell, atur variabel untuk sesi saat ini lalu jalankan server:
+Pastikan `ffmpeg`, `ffprobe`, dan `yt-dlp` tersedia melalui `PATH`, atau tetapkan path eksplisit pada environment. Buka `http://localhost:3000`. Endpoint `/api/health` menunjukkan kemampuan runtime tanpa mengembalikan API key.
 
-```powershell
-$env:GEMINI_API_KEY = "<GEMINI_API_KEY_ANDA>"
-npm start
-```
-
-Buka `http://localhost:3000`. Periksa `http://localhost:3000/api/health` untuk mengetahui apakah server dan konfigurasi Gemini terdeteksi. Endpoint health tidak mengembalikan nilai API key.
-
-## Environment variables
+## Environment dan batas sumber daya
 
 | Nama | Default | Keterangan |
-| --- | --- | --- |
-| `GEMINI_API_KEY` | — | Wajib untuk analisis; simpan di secret/environment setting hosting. |
+| --- | ---: | --- |
+| `GEMINI_API_KEY` | — | Secret backend, tidak pernah diberikan ke browser. |
 | `PORT` | `3000` | Port HTTP aplikasi. |
-| `MAX_VIDEO_MB` | `500` | Batas ukuran video yang diunduh dalam MB (1–2048). |
-| `MAX_VIDEO_DURATION_SECONDS` | `3600` | Durasi maksimum video dalam detik (1–21600). |
-| `FFPROBE_PATH` | `PATH` | Opsional, path penuh binary FFprobe. |
+| `MAX_UPLOAD_MB` | `2048` | Batas upload lokal yang dapat dikonfigurasi (1–32768 MB). |
+| `MAX_SOURCE_GB` | `8` | Batas disk sumber URL, dapat dikonfigurasi (1–512 GB). Bukan batas durasi. |
+| `MAX_CLIPS` | `10` | Jumlah klip maksimum yang ditawarkan UI (1–20). |
+| `MIN_CLIP_SCORE` | `55` | Skor minimum untuk dipilih (0–100). |
+| `ANALYSIS_SEGMENT_SECONDS` | `300` | Durasi segmen (60–1800 detik). |
+| `ANALYSIS_OVERLAP_SECONDS` | `30` | Overlap antarsemen (1–120 detik); harus kurang dari setengah durasi segmen. |
+| `ANALYSIS_SAMPLE_FPS` | `2` | Sampling visual seluruh timeline (1–4 FPS). Kandidat kuat dipindai ulang hingga 4 FPS. |
+| `MAX_REFINEMENTS_PER_SEGMENT` | `2` | Batas pemeriksaan fokus ulang per segmen. |
+| `MAX_CONCURRENT_JOBS` | `1` | Antrean proses untuk menjaga RAM/CPU (1–4). |
+| `SOURCE_DOWNLOAD_TIMEOUT_MINUTES` | `360` | Timeout unduh sumber URL, dapat dikonfigurasi (1–720 menit). |
+| `JOB_TTL_HOURS` | `72` | Masa simpan job/hasil sebelum pembersihan. |
+| `YT_DLP_PATH` | `yt-dlp` | Path executable yt-dlp. |
+| `FFMPEG_PATH` | `ffmpeg-static` | Path executable FFmpeg. |
+| `FFPROBE_PATH` | `ffprobe` | Path executable FFprobe. |
 
-`.env` telah dikecualikan dari Git. `.env.example` hanya berisi nama konfigurasi dan tidak memiliki API key.
+Batas upload, disk sumber, waktu download, jumlah job paralel, serta panjang segmen dapat dikonfigurasi berdasarkan kapasitas hosting. Memperbesar batas tidak menambah kapasitas Railway: sesuaikan dengan persistent/ephemeral disk, RAM, CPU, kuota Gemini, serta timeout platform. Aplikasi tidak mengklaim durasi tanpa batas.
 
-## Menjalankan dan deployment
+## Docker
 
 ```sh
-npm install
-npm start
+docker build -t gaming-auto-clipper-ai .
+docker run --rm -p 3000:3000 \
+  -e GEMINI_API_KEY \
+  -v clipper-data:/app/uploads \
+  -v clipper-results:/app/outputs \
+  gaming-auto-clipper-ai
 ```
 
-Jalankan pemeriksaan sintaks dan pengujian endpoint/validasi URL dengan `npm run check` dan `npm test`.
-
-### Railway
-
-Hubungkan repositori GitHub ke Railway dan deploy sebagai layanan dari repository root. Railway akan mendeteksi `Dockerfile`, yang memasang yt-dlp, FFmpeg, dan FFprobe bersama Node.js 20. Atur `GEMINI_API_KEY` di **Variables**; `PORT` disediakan Railway. Opsional, atur `MAX_VIDEO_MB` dan `MAX_VIDEO_DURATION_SECONDS`. Deploy ulang setelah mengubah variables.
-
-Aplikasi memakai filesystem sementara pada container, dan status job disimpan di memori proses. Gunakan satu replica dan hindari restart saat job berjalan; video yang diunduh dan klip akan hilang saat container diganti. Untuk penggunaan persisten atau banyak replica, perlu storage dan penyimpanan job eksternal yang tidak disediakan proyek ini.
-
-Folder `uploads/` dan `outputs/` dibuat otomatis ketika server berjalan; direktori ini hanya disertakan di repository melalui `.gitkeep`. Video sumber yang diunduh tidak disajikan secara publik, sedangkan klip hasil dapat diunduh melalui URL `/outputs/...`. Job dan file klip sementara dibersihkan setelah 24 jam.
+Container memasang FFmpeg/FFprobe dan `yt-dlp`, menggunakan Node 20, serta menjalankan proses sebagai user non-root. Jangan memasukkan `.env` atau API key ke image. Volume lokal dibutuhkan agar job dan progress dapat dilanjutkan setelah restart; tanpa persistent storage, file hilang ketika instance diganti. Untuk banyak replica atau antrean lintas-instance, backend ini perlu storage dan queue bersama—implementasi sekarang memang dibatasi untuk satu instance.
 
 ## API
 
-- `POST /api/jobs` — buat job dengan JSON `{ "url": "https://..." }`.
-- `POST /api/jobs/:id/process` — mulai satu kali analisis untuk job video yang dibuat.
-- `GET /api/jobs/:id` — periksa status, progress, dan tautan klip job.
-- `GET /api/health` — periksa status konfigurasi layanan.
+- `POST /api/upload` — multipart field `video`, opsional field `maxClips`.
+- `POST /api/jobs` — JSON `{ "url": "https://youtu.be/VIDEO_ID", "maxClips": 8 }` untuk URL video dari platform yang didukung atau tautan MP4 langsung.
+- `POST /api/jobs/:id/process` — mulai atau lanjutkan job. Segmen selesai tidak dianalisis ulang.
+- `GET /api/jobs/:id` — progres, status tiap segmen, kandidat, dan tautan klip.
+- `GET /api/health` — konfigurasi runtime tanpa rahasia.
 
-Gemini API dan layanan hosting dapat memiliki batas kuota, durasi, serta biaya. Pastikan ukuran dan hak penggunaan video sesuai kebijakan layanan.
+## Pengujian
+
+```sh
+npm run check
+npm test
+docker build -t gaming-auto-clipper-ai .
+```
+
+Unit test mencakup cakupan timeline tanpa gap, overlap segmen, skor tujuh dimensi, validasi timestamp, deduplikasi kandidat, pemeringkatan, progres berbasis hasil, pemulihan segmen, dan penolakan SSRF IPv4/IPv6. Pemrosesan sebenarnya tetap bergantung pada URL yang dapat diakses, `yt-dlp`, kapasitas disk/CPU, Gemini API key, dan kuota/latensi layanan.
