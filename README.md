@@ -6,8 +6,9 @@ Aplikasi web untuk memasukkan URL gameplay, mencari momen menarik dengan Gemini,
 
 - Menerima URL publik YouTube, TikTok, Facebook, Instagram, Twitch, X, dan URL langsung berakhiran `.mp4`. Keberhasilan bergantung pada dukungan yt-dlp, akses publik, dan pembatasan tiap platform; semua tautan tidak dijamin berfungsi.
 - Unduh dengan yt-dlp; URL HTTPS saja, pembatasan IP nonpublik pada URL dan setiap koneksi melalui proxy lokal, dan validasi ukuran serta durasi video.
+- Tidak menggunakan cookie login, tidak melewati DRM, dan tidak mengakali pembatasan akses platform.
 - Batas default 500 MB dan 3600 detik; dapat dikonfigurasi.
-- Analisis Gemini untuk momen kill, clutch, comeback, team fight, kemenangan, momen intens, dan kejadian lucu.
+- Analisis Gemini untuk kill/multi-kill, clutch, comeback, team fight, victory, momen intens, dan kejadian lucu.
 - Video MKV ditranscode ke MP4 sementara agar dapat dianalisis Gemini.
 - Maksimal delapan klip dengan timestamp yang divalidasi terhadap durasi video.
 - Konversi otomatis ke MP4 vertikal 1080 × 1920 dan tautan unduhan per klip.
@@ -66,6 +67,8 @@ Buka `http://localhost:3000`. Periksa `http://localhost:3000/api/health` untuk m
 npm install
 npm start
 ```
+
+Jalankan pemeriksaan sintaks dan pengujian endpoint/validasi URL dengan `npm run check` dan `npm test`.
 
 ### Railway
 

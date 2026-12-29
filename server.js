@@ -27,17 +27,19 @@ const UPLOAD_DIR = path.join(__dirname, "uploads");
 const OUTPUT_DIR = path.join(__dirname, "outputs");
 const PUBLIC_DIR = path.join(__dirname, "public");
 const VIDEO_EXTENSIONS = new Set([".mp4", ".webm", ".mov", ".mkv"]);
-const BLOCKED_IPS = new net.BlockList();
+const BLOCKED_IPV4S = new net.BlockList();
 for (const subnet of [
   ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
   ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24],
-  ["192.168.0.0", 16], ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24],
+  ["192.88.99.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24],
   ["224.0.0.0", 4], ["240.0.0.0", 4]
-]) BLOCKED_IPS.addSubnet(subnet[0], subnet[1], "ipv4");
+]) BLOCKED_IPV4S.addSubnet(subnet[0], subnet[1], "ipv4");
+const BLOCKED_IPV6S = new net.BlockList();
 for (const subnet of [
   ["::", 128], ["::1", 128], ["::ffff:0:0", 96], ["64:ff9b:1::", 48], ["100::", 64],
-  ["2001::", 23], ["2001:db8::", 32], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]
-]) BLOCKED_IPS.addSubnet(subnet[0], subnet[1], "ipv6");
+  ["64:ff9b::", 96], ["2001::", 23], ["2001:db8::", 32], ["2002::", 16],
+  ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]
+]) BLOCKED_IPV6S.addSubnet(subnet[0], subnet[1], "ipv6");
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 fs.mkdirSync(OUTPUT_DIR, { recursive: true });
@@ -45,6 +47,7 @@ if (process.env.FFPROBE_PATH) ffmpeg.setFfprobePath(process.env.FFPROBE_PATH);
 
 const jobs = new Map();
 const ai = () => new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+app.locals.resolvePublicHost = resolvePublicHost;
 
 app.disable("x-powered-by");
 app.use(express.static(PUBLIC_DIR, { index: "index.html", dotfiles: "deny" }));
@@ -63,7 +66,7 @@ app.get("/api/health", (_req, res) => {
 
 app.post("/api/jobs", async (req, res, next) => {
   try {
-    const url = await validateVideoUrl(req.body?.url);
+    const url = await validateVideoUrl(req.body?.url, app.locals.resolvePublicHost);
     const id = crypto.randomUUID();
     jobs.set(id, {
       id,
@@ -102,13 +105,13 @@ app.post("/api/jobs/:id/process", async (req, res) => {
   }
 
   job.status = "processing";
-  job.progress = 10;
+  job.progress = 5;
   res.json({ message: "Analisis AI dimulai.", id: job.id });
   processVideo(job).catch(error => {
     job.status = "failed";
     job.progress = 100;
     job.error = publicError(error);
-    console.error(`Job ${job.id} gagal:`, error);
+    console.error(`Job ${job.id} gagal: ${safeErrorMessage(error)}`);
   });
 });
 
@@ -220,7 +223,7 @@ async function processVideo(job) {
       try {
         await ai().files.delete({ name: remoteFile.name });
       } catch (error) {
-        console.warn(`Tidak dapat menghapus file Gemini untuk job ${job.id}:`, error.message);
+        console.warn(`Tidak dapat menghapus file Gemini untuk job ${job.id}: ${safeErrorMessage(error)}`);
       }
     }
   }
@@ -228,7 +231,7 @@ async function processVideo(job) {
 
 function analysisPrompt(duration) {
   return `Analisis video gameplay ini. Durasi video tepat ${duration.toFixed(2)} detik. Pilih maksimal 8 momen yang paling menarik untuk klip pendek.
-Deteksi momen kill, clutch, comeback, team fight, kemenangan, kejadian lucu, atau aksi intens.
+Cari kill dan multi-kill, clutch, comeback, team fight, victory/kemenangan, momen lucu, dan aksi paling intens.
 Kembalikan hanya JSON dengan bentuk {"clips":[{"start":12.5,"end":35,"title":"Clutch 1v3","reason":"Pertarungan intens"}]}.
 Aturan:
 - Timestamp berupa detik sejak awal video, start >= 0, dan end <= ${duration.toFixed(2)}.
@@ -257,13 +260,11 @@ function validateClips(candidates, duration) {
     const { start, end } = candidate;
     if (typeof start !== "number" || typeof end !== "number") continue;
     if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
-    const boundedStart = Math.max(0, start);
-    const boundedEnd = Math.min(duration, end);
-    const length = boundedEnd - boundedStart;
-    if (start >= duration || end <= 0 || length < 3 || length > 45) continue;
+    const length = end - start;
+    if (start < 0 || end > duration || length < 3 || length > 45) continue;
     valid.push({
-      start: boundedStart,
-      end: boundedEnd,
+      start,
+      end,
       title: safeText(candidate.title, `Gaming moment ${index + 1}`, 100),
       reason: safeText(candidate.reason, "", 240)
     });
@@ -299,7 +300,7 @@ const PLATFORM_HOSTS = [
   "twitch.tv", "x.com", "twitter.com"
 ];
 
-async function validateVideoUrl(value) {
+async function validateVideoUrl(value, resolveHost = resolvePublicHost) {
   if (typeof value !== "string" || value.length > 4096) {
     throw new Error("Masukkan URL video yang valid.");
   }
@@ -319,7 +320,7 @@ async function validateVideoUrl(value) {
     throw new Error("Tautan harus berasal dari platform video yang dikenal atau berakhiran .mp4.");
   }
   if (net.isIP(hostname)) throw new Error("URL dengan alamat IP langsung tidak diizinkan.");
-  await resolvePublicHost(hostname);
+  assertPublicAddresses(await resolveHost(hostname));
   return url;
 }
 
@@ -330,8 +331,13 @@ async function resolvePublicHost(hostname) {
   } catch {
     throw new Error("Host URL tidak dapat dijangkau atau tidak memiliki DNS publik.");
   }
-  if (!addresses.length || addresses.some(({ address, family }) =>
-    BLOCKED_IPS.check(address, family === 4 ? "ipv4" : "ipv6")
+  return assertPublicAddresses(addresses);
+}
+
+function assertPublicAddresses(addresses) {
+  if (!Array.isArray(addresses) || !addresses.length || addresses.some(({ address, family }) =>
+    net.isIP(address) !== family ||
+    (family === 4 ? BLOCKED_IPV4S : BLOCKED_IPV6S).check(address, family === 4 ? "ipv4" : "ipv6")
   )) {
     throw new Error("URL ditolak karena host mengarah ke alamat IP privat atau nonpublik.");
   }
@@ -380,7 +386,7 @@ function createSafeProxy() {
 async function downloadVideo(job, proxyURL) {
   const outputTemplate = path.join(UPLOAD_DIR, `${job.id}.%(ext)s`);
   const args = [
-    "--no-playlist", "--no-warnings", "--newline",
+    "--ignore-config", "--no-playlist", "--no-warnings", "--newline",
     "--no-write-info-json", "--no-write-thumbnail", "--no-write-subs", "--no-write-auto-subs",
     "--max-filesize", `${MAX_VIDEO_MB}M`, "--match-filter", `duration <= ${MAX_VIDEO_DURATION_SECONDS}`,
     "--socket-timeout", "20", "--retries", "2", "--fragment-retries", "2",
@@ -432,13 +438,19 @@ async function downloadVideo(job, proxyURL) {
       clearTimeout(timeout);
       error ? reject(error) : resolve();
     };
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", data => {
+    const captureProgress = data => {
       const progressMatch = data.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
-      if (progressMatch) job.progress = Math.min(16, 8 + Number(progressMatch[1]) * 0.08);
-    });
+      if (progressMatch) {
+        job.progress = Math.max(job.progress, Math.min(17, 8 + Number(progressMatch[1]) * 0.09));
+      }
+    };
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", captureProgress);
     child.stderr.setEncoding("utf8");
-    child.stderr.on("data", data => { stderr = `${stderr}${data}`.slice(-4000); });
+    child.stderr.on("data", data => {
+      stderr = `${stderr}${data}`.slice(-4000);
+      captureProgress(data);
+    });
     child.once("error", error => finish(new Error(
       error.code === "ENOENT" ? "yt-dlp tidak tersedia pada server." : "Proses unduhan gagal dijalankan."
     )));
@@ -513,11 +525,17 @@ function transcodeForAnalysis(input, output) {
 }
 
 function publicError(error) {
-  const message = error instanceof Error ? error.message : "";
+  const message = safeErrorMessage(error);
   if (/API key|PERMISSION_DENIED|UNAUTHENTICATED/i.test(message)) {
     return "Akses Gemini ditolak. Periksa GEMINI_API_KEY dan izin API key.";
   }
   return message || "Pemrosesan video gagal. Periksa tautan dan coba lagi.";
+}
+
+function safeErrorMessage(error) {
+  const message = error instanceof Error ? error.message : "";
+  const key = process.env.GEMINI_API_KEY;
+  return key ? message.replaceAll(key, "[redacted]") : message;
 }
 
 function positiveInteger(value, name, fallback, maximum) {
@@ -581,4 +599,8 @@ app.use((error, _req, res, _next) => {
   res.status(400).json({ error: error.message || "Permintaan gagal. Periksa file lalu coba lagi." });
 });
 
-app.listen(PORT, () => console.log(`Gaming Auto Clipper AI aktif di port ${PORT}`));
+if (process.env.NODE_ENV !== "test") {
+  app.listen(PORT, () => console.log(`Gaming Auto Clipper AI aktif di port ${PORT}`));
+}
+
+export { app, validateClips, validateVideoUrl };
