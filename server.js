@@ -1,53 +1,47 @@
 import express from "express";
-import multer from "multer";
 import path from "node:path";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import crypto from "node:crypto";
+import dns from "node:dns/promises";
+import net from "node:net";
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { GoogleGenAI } from "@google/genai";
 import ffmpeg from "fluent-ffmpeg";
-import ffmpegPath from "ffmpeg-static";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = positiveInteger(process.env.PORT, "PORT", 3000, 65535);
-const MAX_UPLOAD_MB = positiveInteger(process.env.MAX_UPLOAD_MB, "MAX_UPLOAD_MB", 500, 2048);
-const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
+const MAX_VIDEO_MB = positiveInteger(process.env.MAX_VIDEO_MB, "MAX_VIDEO_MB", 500, 2048);
+const MAX_VIDEO_BYTES = MAX_VIDEO_MB * 1024 * 1024;
+const MAX_VIDEO_DURATION_SECONDS = positiveInteger(
+  process.env.MAX_VIDEO_DURATION_SECONDS,
+  "MAX_VIDEO_DURATION_SECONDS",
+  3600,
+  21600
+);
 const JOB_TTL_MS = 24 * 60 * 60 * 1000;
 const UPLOAD_DIR = path.join(__dirname, "uploads");
 const OUTPUT_DIR = path.join(__dirname, "outputs");
 const PUBLIC_DIR = path.join(__dirname, "public");
-const ALLOWED_EXTENSIONS = new Set([".mp4", ".webm", ".mov", ".mkv"]);
-const ALLOWED_MIME_TYPES = new Set([
-  "video/mp4",
-  "video/webm",
-  "video/quicktime",
-  "video/x-matroska",
-  "application/octet-stream"
-]);
+const VIDEO_EXTENSIONS = new Set([".mp4", ".webm", ".mov", ".mkv"]);
+const BLOCKED_IPS = new net.BlockList();
+for (const subnet of [
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
+  ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24],
+  ["192.168.0.0", 16], ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24],
+  ["224.0.0.0", 4], ["240.0.0.0", 4]
+]) BLOCKED_IPS.addSubnet(subnet[0], subnet[1], "ipv4");
+for (const subnet of [
+  ["::", 128], ["::1", 128], ["::ffff:0:0", 96], ["64:ff9b:1::", 48], ["100::", 64],
+  ["2001::", 23], ["2001:db8::", 32], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]
+]) BLOCKED_IPS.addSubnet(subnet[0], subnet[1], "ipv6");
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 fs.mkdirSync(OUTPUT_DIR, { recursive: true });
-if (!ffmpegPath) throw new Error("Binary FFmpeg tidak tersedia dari paket ffmpeg-static.");
-ffmpeg.setFfmpegPath(ffmpegPath);
 if (process.env.FFPROBE_PATH) ffmpeg.setFfprobePath(process.env.FFPROBE_PATH);
-
-const storage = multer.diskStorage({
-  destination: (_req, _file, callback) => callback(null, UPLOAD_DIR),
-  filename: (_req, file, callback) => {
-    callback(null, `${crypto.randomUUID()}${path.extname(file.originalname).toLowerCase()}`);
-  }
-});
-const upload = multer({
-  storage,
-  limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 },
-  fileFilter: (_req, file, callback) => {
-    const extension = path.extname(file.originalname).toLowerCase();
-    const valid = ALLOWED_EXTENSIONS.has(extension) && ALLOWED_MIME_TYPES.has(file.mimetype);
-    callback(valid ? null : new Error("Format tidak didukung. Pilih video MP4, WEBM, MOV, atau MKV."), valid);
-  }
-});
 
 const jobs = new Map();
 const ai = () => new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
@@ -61,25 +55,30 @@ app.get("/api/health", (_req, res) => {
   res.json({
     ok: true,
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
-    ffmpegConfigured: Boolean(ffmpegPath),
-    maxUploadMb: MAX_UPLOAD_MB
+    ffmpegConfigured: true,
+    maxVideoMb: MAX_VIDEO_MB,
+    maxVideoDurationSeconds: MAX_VIDEO_DURATION_SECONDS
   });
 });
 
-app.post("/api/upload", upload.single("video"), (req, res) => {
-  if (!req.file) return res.status(400).json({ error: "Pilih file video untuk diunggah." });
-  const id = path.parse(req.file.filename).name;
-  jobs.set(id, {
-    id,
-    input: req.file.path,
-    originalName: req.file.originalname,
-    status: "uploaded",
-    progress: 5,
-    clips: [],
-    error: null,
-    createdAt: Date.now()
-  });
-  res.status(201).json({ id, filename: req.file.originalname, size: req.file.size });
+app.post("/api/jobs", async (req, res, next) => {
+  try {
+    const url = await validateVideoUrl(req.body?.url);
+    const id = crypto.randomUUID();
+    jobs.set(id, {
+      id,
+      sourceURL: url.href,
+      input: null,
+      status: "queued",
+      progress: 2,
+      clips: [],
+      error: null,
+      createdAt: Date.now()
+    });
+    res.status(201).json({ id });
+  } catch (error) {
+    next(error);
+  }
 });
 
 app.get("/api/jobs/:id", (req, res) => {
@@ -91,7 +90,7 @@ app.get("/api/jobs/:id", (req, res) => {
 app.post("/api/jobs/:id/process", async (req, res) => {
   const job = jobs.get(req.params.id);
   if (!job) return res.status(404).json({ error: "Job tidak ditemukan atau sudah kedaluwarsa." });
-  if (job.status !== "uploaded") {
+  if (job.status !== "queued") {
     return res.status(409).json({
       error: job.status === "processing" ? "Video ini sedang diproses." : "Video ini sudah pernah diproses."
     });
@@ -99,7 +98,6 @@ app.post("/api/jobs/:id/process", async (req, res) => {
   if (!process.env.GEMINI_API_KEY) {
     job.status = "failed";
     job.error = "Gemini belum dikonfigurasi. Atur GEMINI_API_KEY di environment server.";
-    await removeFile(job.input);
     return res.status(503).json({ error: "Gemini belum dikonfigurasi. Atur GEMINI_API_KEY di environment server." });
   }
 
@@ -116,14 +114,22 @@ app.post("/api/jobs/:id/process", async (req, res) => {
 
 async function processVideo(job) {
   let remoteFile;
-  const analysisInput = path.extname(job.input).toLowerCase() === ".mkv"
-    ? path.join(UPLOAD_DIR, `${job.id}-analysis.mp4`)
-    : job.input;
+  let analysisInput;
+  let proxy;
   const generatedOutputs = [];
   try {
+    proxy = await createSafeProxy();
+    job.progress = 5;
+    job.input = await downloadVideo(job, proxy.url);
     const duration = await getDuration(job.input);
     if (!Number.isFinite(duration) || duration <= 0) throw new Error("Durasi video tidak dapat dibaca.");
+    if (duration > MAX_VIDEO_DURATION_SECONDS) {
+      throw new Error(`Durasi video melebihi batas ${MAX_VIDEO_DURATION_SECONDS} detik.`);
+    }
     job.progress = 18;
+    analysisInput = path.extname(job.input).toLowerCase() === ".mkv"
+      ? path.join(UPLOAD_DIR, `${job.id}-analysis.mp4`)
+      : job.input;
     if (analysisInput !== job.input) {
       await transcodeForAnalysis(job.input, analysisInput);
     }
@@ -206,7 +212,10 @@ async function processVideo(job) {
     throw error;
   } finally {
     await removeFile(job.input);
-    if (analysisInput !== job.input) await removeFile(analysisInput);
+    if (analysisInput && analysisInput !== job.input) await removeFile(analysisInput);
+    await removeJobInputs(job.id);
+    if (proxy) await proxy.close();
+    job.sourceURL = null;
     if (remoteFile?.name) {
       try {
         await ai().files.delete({ name: remoteFile.name });
@@ -285,6 +294,186 @@ function mimeFromExt(ext) {
   })[ext] || "application/octet-stream";
 }
 
+const PLATFORM_HOSTS = [
+  "youtube.com", "youtu.be", "tiktok.com", "facebook.com", "fb.watch", "instagram.com",
+  "twitch.tv", "x.com", "twitter.com"
+];
+
+async function validateVideoUrl(value) {
+  if (typeof value !== "string" || value.length > 4096) {
+    throw new Error("Masukkan URL video yang valid.");
+  }
+  let url;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    throw new Error("URL video tidak valid.");
+  }
+  if (url.protocol !== "https:" || url.username || url.password || (url.port && url.port !== "443")) {
+    throw new Error("Gunakan URL HTTPS publik tanpa kredensial atau port khusus.");
+  }
+  const hostname = url.hostname.toLowerCase().replace(/\.$/, "");
+  const isPlatform = PLATFORM_HOSTS.some(domain => hostname === domain || hostname.endsWith(`.${domain}`));
+  const isDirectMp4 = /\.mp4$/i.test(url.pathname);
+  if (!isPlatform && !isDirectMp4) {
+    throw new Error("Tautan harus berasal dari platform video yang dikenal atau berakhiran .mp4.");
+  }
+  if (net.isIP(hostname)) throw new Error("URL dengan alamat IP langsung tidak diizinkan.");
+  await resolvePublicHost(hostname);
+  return url;
+}
+
+async function resolvePublicHost(hostname) {
+  let addresses;
+  try {
+    addresses = await dns.lookup(hostname, { all: true, verbatim: true });
+  } catch {
+    throw new Error("Host URL tidak dapat dijangkau atau tidak memiliki DNS publik.");
+  }
+  if (!addresses.length || addresses.some(({ address, family }) =>
+    BLOCKED_IPS.check(address, family === 4 ? "ipv4" : "ipv6")
+  )) {
+    throw new Error("URL ditolak karena host mengarah ke alamat IP privat atau nonpublik.");
+  }
+  return addresses;
+}
+
+function createSafeProxy() {
+  return new Promise((resolve, reject) => {
+    const server = createServer((_request, response) => {
+      response.writeHead(403, { connection: "close" });
+      response.end("Only validated HTTPS tunnels are allowed.");
+    });
+    server.on("connect", async (request, client, head) => {
+      let destination;
+      try {
+        destination = new URL(`https://${request.url}`);
+        if (destination.port && destination.port !== "443") throw new Error("Port is not allowed.");
+        const addresses = await resolvePublicHost(destination.hostname);
+        const address = addresses[0];
+        const upstream = net.connect({ host: address.address, port: 443, family: address.family });
+        upstream.setTimeout(30000, () => upstream.destroy());
+        upstream.once("connect", () => {
+          client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          if (head.length) upstream.write(head);
+          upstream.pipe(client);
+          client.pipe(upstream);
+        });
+        upstream.once("error", () => client.destroy());
+        client.once("error", () => upstream.destroy());
+        client.once("close", () => upstream.destroy());
+      } catch {
+        client.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      }
+    });
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.removeListener("error", reject);
+      resolve({
+        url: `http://127.0.0.1:${server.address().port}`,
+        close: () => new Promise((done, fail) => server.close(error => error ? fail(error) : done()))
+      });
+    });
+  });
+}
+
+async function downloadVideo(job, proxyURL) {
+  const outputTemplate = path.join(UPLOAD_DIR, `${job.id}.%(ext)s`);
+  const args = [
+    "--no-playlist", "--no-warnings", "--newline",
+    "--no-write-info-json", "--no-write-thumbnail", "--no-write-subs", "--no-write-auto-subs",
+    "--max-filesize", `${MAX_VIDEO_MB}M`, "--match-filter", `duration <= ${MAX_VIDEO_DURATION_SECONDS}`,
+    "--socket-timeout", "20", "--retries", "2", "--fragment-retries", "2",
+    "--merge-output-format", "mp4", "--output", outputTemplate, "--proxy", proxyURL,
+    job.sourceURL
+  ];
+  job.progress = 8;
+  await new Promise((resolve, reject) => {
+    const env = { ...process.env, NO_PROXY: "", no_proxy: "" };
+    for (const name of ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]) {
+      delete env[name];
+    }
+    Object.assign(env, {
+      HTTP_PROXY: proxyURL, http_proxy: proxyURL,
+      HTTPS_PROXY: proxyURL, https_proxy: proxyURL,
+      ALL_PROXY: proxyURL, all_proxy: proxyURL
+    });
+    const child = spawn("yt-dlp", args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    let settled = false;
+    let forcedError;
+    const checkSize = async () => {
+      try {
+        const files = await fsp.readdir(UPLOAD_DIR);
+        for (const name of files.filter(name => name.startsWith(`${job.id}.`))) {
+          const stat = await fsp.stat(path.join(UPLOAD_DIR, name));
+          if (stat.size > MAX_VIDEO_BYTES) {
+            forcedError = new Error(`Ukuran video melebihi batas ${MAX_VIDEO_MB} MB.`);
+            child.kill("SIGKILL");
+            return;
+          }
+        }
+      } catch (error) {
+        if (error.code !== "ENOENT") {
+          forcedError = error;
+          child.kill("SIGKILL");
+        }
+      }
+    };
+    const interval = setInterval(checkSize, 250);
+    const timeout = setTimeout(() => {
+      forcedError = new Error("Unduhan terlalu lama dan dihentikan. Coba tautan video yang lebih pendek.");
+      child.kill("SIGKILL");
+    }, 30 * 60 * 1000);
+    const finish = error => {
+      if (settled) return;
+      settled = true;
+      clearInterval(interval);
+      clearTimeout(timeout);
+      error ? reject(error) : resolve();
+    };
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", data => {
+      const progressMatch = data.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
+      if (progressMatch) job.progress = Math.min(16, 8 + Number(progressMatch[1]) * 0.08);
+    });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", data => { stderr = `${stderr}${data}`.slice(-4000); });
+    child.once("error", error => finish(new Error(
+      error.code === "ENOENT" ? "yt-dlp tidak tersedia pada server." : "Proses unduhan gagal dijalankan."
+    )));
+    child.once("close", code => {
+      if (settled) return;
+      if (forcedError) {
+        finish(forcedError);
+        return;
+      }
+      if (code !== 0) {
+        const detail = /too large|maximum file size/i.test(stderr)
+          ? `Ukuran video melebihi batas ${MAX_VIDEO_MB} MB.`
+          : "yt-dlp gagal mengunduh video. Tautan mungkin privat, tidak didukung, dibatasi platform, atau kedaluwarsa.";
+        finish(new Error(detail));
+      } else {
+        finish();
+      }
+    });
+  });
+  const downloaded = (await fsp.readdir(UPLOAD_DIR, { withFileTypes: true }))
+    .filter(entry => entry.isFile() && entry.name.startsWith(`${job.id}.`) &&
+      VIDEO_EXTENSIONS.has(path.extname(entry.name).toLowerCase()))
+    .map(entry => path.join(UPLOAD_DIR, entry.name));
+  if (downloaded.length !== 1) {
+    await Promise.all(downloaded.map(removeFile));
+    throw new Error("Video tidak dapat diunduh dalam format yang didukung.");
+  }
+  const stat = await fsp.stat(downloaded[0]);
+  if (stat.size > MAX_VIDEO_BYTES) {
+    await removeFile(downloaded[0]);
+    throw new Error(`Ukuran video melebihi batas ${MAX_VIDEO_MB} MB.`);
+  }
+  return downloaded[0];
+}
+
 function getDuration(input) {
   return new Promise((resolve, reject) => {
     ffmpeg.ffprobe(input, (error, metadata) => {
@@ -328,7 +517,7 @@ function publicError(error) {
   if (/API key|PERMISSION_DENIED|UNAUTHENTICATED/i.test(message)) {
     return "Akses Gemini ditolak. Periksa GEMINI_API_KEY dan izin API key.";
   }
-  return message || "Pemrosesan video gagal. Coba lagi dengan file yang berbeda.";
+  return message || "Pemrosesan video gagal. Periksa tautan dan coba lagi.";
 }
 
 function positiveInteger(value, name, fallback, maximum) {
@@ -345,11 +534,19 @@ function delay(milliseconds) {
 }
 
 async function removeFile(file) {
+  if (!file) return;
   try {
     await fsp.unlink(file);
   } catch (error) {
     if (error.code !== "ENOENT") console.warn(`Tidak dapat menghapus file sementara ${path.basename(file)}:`, error.message);
   }
+}
+
+async function removeJobInputs(id) {
+  const files = await fsp.readdir(UPLOAD_DIR, { withFileTypes: true });
+  await Promise.all(files
+    .filter(file => file.isFile() && file.name.startsWith(`${id}.`))
+    .map(file => removeFile(path.join(UPLOAD_DIR, file.name))));
 }
 
 async function expireOldFiles() {
@@ -381,9 +578,6 @@ cleanupTimer.unref();
 
 app.use((error, _req, res, _next) => {
   if (res.headersSent) return;
-  if (error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE") {
-    return res.status(413).json({ error: `Ukuran video melebihi batas ${MAX_UPLOAD_MB} MB.` });
-  }
   res.status(400).json({ error: error.message || "Permintaan gagal. Periksa file lalu coba lagi." });
 });
 

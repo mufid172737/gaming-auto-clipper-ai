@@ -1,0 +1,10 @@
+.git
+.env
+.env.*
+!.env.example
+node_modules
+uploads/*
+!uploads/.gitkeep
+outputs/*
+!outputs/.gitkeep
+npm-debug.log*

@@ -1,10 +1,12 @@
 # Gaming Auto Clipper AI
 
-Aplikasi web untuk mengunggah gameplay, mencari momen menarik dengan Gemini, dan mengunduh klip MP4 vertikal 1080 × 1920 (9:16) hasil pemotongan FFmpeg.
+Aplikasi web untuk memasukkan URL gameplay, mencari momen menarik dengan Gemini, dan mengunduh klip MP4 vertikal 1080 × 1920 (9:16) hasil pemotongan FFmpeg.
 
 ## Fitur
 
-- Upload MP4, WEBM, MOV, dan MKV (maksimal 500 MB secara default).
+- Menerima URL publik YouTube, TikTok, Facebook, Instagram, Twitch, X, dan URL langsung berakhiran `.mp4`. Keberhasilan bergantung pada dukungan yt-dlp, akses publik, dan pembatasan tiap platform; semua tautan tidak dijamin berfungsi.
+- Unduh dengan yt-dlp; URL HTTPS saja, pembatasan IP nonpublik pada URL dan setiap koneksi melalui proxy lokal, dan validasi ukuran serta durasi video.
+- Batas default 500 MB dan 3600 detik; dapat dikonfigurasi.
 - Analisis Gemini untuk momen kill, clutch, comeback, team fight, kemenangan, momen intens, dan kejadian lucu.
 - Video MKV ditranscode ke MP4 sementara agar dapat dianalisis Gemini.
 - Maksimal delapan klip dengan timestamp yang divalidasi terhadap durasi video.
@@ -15,18 +17,20 @@ Aplikasi web untuk mengunggah gameplay, mencari momen menarik dengan Gemini, dan
 ## Persyaratan
 
 - Node.js 20 atau lebih baru.
-- Binary FFmpeg yang mendukung encoder `libx264` dan AAC. Paket `ffmpeg-static` menyediakannya.
-- FFprobe tersedia di `PATH` untuk membaca durasi video. Jika lokasinya berbeda, atur `FFPROBE_PATH`.
+- yt-dlp, FFmpeg dengan encoder `libx264` dan AAC, serta FFprobe.
 - API key Gemini dengan akses ke Gemini API dan pemrosesan file video.
 
 ## Instalasi lokal
 
 ```sh
 npm install
+python3 -m venv .venv
+. .venv/bin/activate
+pip install yt-dlp
 cp .env.example .env
 ```
 
-Isi `GEMINI_API_KEY` di `.env`, lalu ekspor nilainya ke environment sebelum menjalankan aplikasi. Contoh shell Linux/macOS:
+Pasang FFmpeg/FFprobe dengan package manager sistem dan pastikan keduanya ada di `PATH`. Isi `GEMINI_API_KEY` di `.env`, lalu ekspor nilainya ke environment sebelum menjalankan aplikasi. Contoh shell Linux/macOS:
 
 ```sh
 set -a
@@ -50,7 +54,8 @@ Buka `http://localhost:3000`. Periksa `http://localhost:3000/api/health` untuk m
 | --- | --- | --- |
 | `GEMINI_API_KEY` | — | Wajib untuk analisis; simpan di secret/environment setting hosting. |
 | `PORT` | `3000` | Port HTTP aplikasi. |
-| `MAX_UPLOAD_MB` | `500` | Batas ukuran upload dalam MB (1–2048). |
+| `MAX_VIDEO_MB` | `500` | Batas ukuran video yang diunduh dalam MB (1–2048). |
+| `MAX_VIDEO_DURATION_SECONDS` | `3600` | Durasi maksimum video dalam detik (1–21600). |
 | `FFPROBE_PATH` | `PATH` | Opsional, path penuh binary FFprobe. |
 
 `.env` telah dikecualikan dari Git. `.env.example` hanya berisi nama konfigurasi dan tidak memiliki API key.
@@ -62,14 +67,18 @@ npm install
 npm start
 ```
 
-Deploy sebagai layanan Node.js yang mendukung Node 20+, penyimpanan filesystem sementara, koneksi keluar ke Gemini API, serta FFprobe. Atur `GEMINI_API_KEY` pada secret/environment variables layanan hosting, `PORT` sesuai ketentuan platform, dan pastikan `ffprobe` tersedia pada `PATH` (atau tetapkan `FFPROBE_PATH`). Build Docker atau konfigurasi layanan juga perlu menyediakan writable disk yang cukup untuk video sumber dan klip hasil. Jalankan hanya satu instance aplikasi: status job disimpan di memori proses dan tidak dibagikan antar-instance.
+### Railway
 
-Folder `uploads/` dan `outputs/` dibuat otomatis ketika server berjalan; direktori ini hanya disertakan di repository melalui `.gitkeep`. Unggahan tidak disajikan secara publik, sedangkan klip hasil dapat diunduh melalui URL `/outputs/...`. Job dan file klip sementara dibersihkan setelah 24 jam.
+Hubungkan repositori GitHub ke Railway dan deploy sebagai layanan dari repository root. Railway akan mendeteksi `Dockerfile`, yang memasang yt-dlp, FFmpeg, dan FFprobe bersama Node.js 20. Atur `GEMINI_API_KEY` di **Variables**; `PORT` disediakan Railway. Opsional, atur `MAX_VIDEO_MB` dan `MAX_VIDEO_DURATION_SECONDS`. Deploy ulang setelah mengubah variables.
+
+Aplikasi memakai filesystem sementara pada container, dan status job disimpan di memori proses. Gunakan satu replica dan hindari restart saat job berjalan; video yang diunduh dan klip akan hilang saat container diganti. Untuk penggunaan persisten atau banyak replica, perlu storage dan penyimpanan job eksternal yang tidak disediakan proyek ini.
+
+Folder `uploads/` dan `outputs/` dibuat otomatis ketika server berjalan; direktori ini hanya disertakan di repository melalui `.gitkeep`. Video sumber yang diunduh tidak disajikan secara publik, sedangkan klip hasil dapat diunduh melalui URL `/outputs/...`. Job dan file klip sementara dibersihkan setelah 24 jam.
 
 ## API
 
-- `POST /api/upload` — unggah satu file pada field multipart `video`.
-- `POST /api/jobs/:id/process` — mulai satu kali analisis untuk job yang diunggah.
+- `POST /api/jobs` — buat job dengan JSON `{ "url": "https://..." }`.
+- `POST /api/jobs/:id/process` — mulai satu kali analisis untuk job video yang dibuat.
 - `GET /api/jobs/:id` — periksa status, progress, dan tautan klip job.
 - `GET /api/health` — periksa status konfigurasi layanan.
 
