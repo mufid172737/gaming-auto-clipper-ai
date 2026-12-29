@@ -7,11 +7,11 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "check": "node --check server.js && node --check lib/timeline.js && node --check lib/network.js && node --check lib/egress-proxy.js",
+    "check": "node --check server.js && node --check lib/timeline.js && node --check lib/network.js && node --check lib/egress-proxy.js && node --check lib/ytdlp.js",
     "test": "node --test"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "dependencies": {
     "@google/genai": "^1.30.0",

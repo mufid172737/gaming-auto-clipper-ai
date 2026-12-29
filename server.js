@@ -18,6 +18,7 @@ import {
   validateSegmentCandidates
 } from "./lib/timeline.js";
 import { validateVideoUrl } from "./lib/network.js";
+import { YtDlpError, downloadArgs, metadataArgs, ytDlpFailure, ytDlpWarnings } from "./lib/ytdlp.js";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -370,21 +371,14 @@ async function processJob(job) {
 async function downloadRemoteSource(job) {
   job.stage = "validating";
   await saveJob(job);
-  const validated = await validateVideoUrl(job.sourceUrl);
+  const validated = await validateVideoUrl(job.sourceUrl, app.locals.resolvePublicHost);
   job.sourceUrl = validated.url;
   const proxy = await createSafeEgressProxy();
   try {
-    const metadataResult = await runCommand(YT_DLP_PATH, [
-      "--proxy", proxy.url,
-      "--dump-single-json",
-      "--skip-download",
-      "--no-playlist",
-      "--no-warnings",
-      "--ignore-config",
-      "--no-call-home",
-      "--no-color",
-      validated.url
-    ], { timeoutMs: 120_000, maxOutputBytes: 8 * 1024 * 1024 });
+    const metadataResult = await runYtDlp(
+      metadataArgs({ proxyUrl: proxy.url, url: validated.url }),
+      { timeoutMs: 120_000, maxOutputBytes: 8 * 1024 * 1024 }
+    );
     let metadata;
     try {
       metadata = JSON.parse(metadataResult.stdout);
@@ -432,24 +426,14 @@ async function downloadRemoteSource(job) {
     for (const name of await fsp.readdir(UPLOAD_DIR)) {
       if (name.startsWith(`${job.id}-source.`)) await removeFile(path.join(UPLOAD_DIR, name));
     }
-    const args = [
-      "--proxy", proxy.url,
-      "--no-playlist",
-      "--no-warnings",
-      "--ignore-config",
-      "--no-call-home",
-      "--no-color",
-      "--newline",
-      "--progress",
-      "--progress-template", "download:DL_PROGRESS:%(progress._percent_str)s",
-      "--max-filesize", `${MAX_SOURCE_GB}G`,
-      "--format", "bv*+ba/b",
-      "--merge-output-format", "mkv",
-      "--output", `${prefix}.%(ext)s`,
-      validated.url
-    ];
+    const args = downloadArgs({
+      proxyUrl: proxy.url,
+      url: validated.url,
+      outputTemplate: `${prefix}.%(ext)s`,
+      maxSourceGb: MAX_SOURCE_GB
+    });
     let downloadOutput = "";
-    await runCommand(YT_DLP_PATH, args, {
+    await runYtDlp(args, {
       timeoutMs: DOWNLOAD_TIMEOUT_MS,
       maxOutputBytes: 1024 * 1024,
       captureOutput: false,
@@ -882,7 +866,10 @@ function runCommand(command, args, {
     child.on("close", code => {
       if (abortError) finish(abortError);
       else if (code === 0) finish(null, { stdout, stderr });
-      else finish(new Error(`${path.basename(command)} berhenti dengan kode ${code}: ${stderr.trim().slice(-1200)}`));
+      else finish(Object.assign(
+        new Error(`${path.basename(command)} berhenti dengan kode ${code}: ${stderr.trim().slice(-1200)}`),
+        { exitCode: code, stderr }
+      ));
     });
 
     function finish(error, result) {
@@ -895,6 +882,20 @@ function runCommand(command, args, {
       else resolve(result);
     }
   });
+}
+
+// Peringatan yt-dlp selalu dicatat, dan baris ERROR menjadi penyebab yang ditampilkan.
+async function runYtDlp(args, options) {
+  const logWarnings = stderr => ytDlpWarnings(stderr).forEach(line => console.warn(`yt-dlp ${line}`));
+  try {
+    const result = await runCommand(YT_DLP_PATH, args, options);
+    logWarnings(result.stderr);
+    return result;
+  } catch (error) {
+    if (error.stderr === undefined) throw error;
+    logWarnings(error.stderr);
+    throw ytDlpFailure(error.exitCode, error.stderr);
+  }
 }
 
 async function restoreJobs() {
@@ -974,11 +975,11 @@ async function expireOldFiles() {
 }
 
 function publicError(error) {
+  if (error instanceof YtDlpError) return error.publicMessage;
   const message = safeErrorMessage(error);
   if (/API key|PERMISSION_DENIED|UNAUTHENTICATED/i.test(message)) {
     return "Akses Gemini ditolak. Periksa GEMINI_API_KEY dan izin API key.";
   }
-  if (/yt-dlp/i.test(message)) return "Video tidak dapat diunduh. Pastikan tautan publik dan yt-dlp sudah diperbarui.";
   return message || "Pemrosesan video gagal. Coba lanjutkan pekerjaan atau unggah file berbeda.";
 }
 

@@ -1,4 +1,4 @@
-FROM node:20-bookworm-slim
+FROM node:22-bookworm-slim
 
 ENV NODE_ENV=production \
     PATH="/opt/yt-dlp/bin:${PATH}" \
@@ -10,7 +10,8 @@ ARG YT_DLP_VERSION=2026.12.12
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates ffmpeg python3 python3-venv \
     && python3 -m venv /opt/yt-dlp \
-    && /opt/yt-dlp/bin/pip install --no-cache-dir "yt-dlp==${YT_DLP_VERSION}" \
+    && /opt/yt-dlp/bin/pip install --no-cache-dir "yt-dlp[default]==${YT_DLP_VERSION}" \
+    && /opt/yt-dlp/bin/python -c "import yt_dlp_ejs" \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
