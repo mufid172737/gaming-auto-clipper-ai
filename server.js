@@ -15,10 +15,12 @@ import {
   planSegments,
   retryableSegments,
   selectRankedCandidates,
+  toSegmentTime,
   validateSegmentCandidates
 } from "./lib/timeline.js";
 import { validateVideoUrl } from "./lib/network.js";
-import { YtDlpError, downloadArgs, metadataArgs, ytDlpFailure, ytDlpWarnings } from "./lib/ytdlp.js";
+import { YtDlpError, downloadArgs, metadataArgs, redactUrls, ytDlpFailure, ytDlpWarnings } from "./lib/ytdlp.js";
+import { ffmpegInputArgs, inspectRemote, proxyEnv } from "./lib/remote.js";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -35,6 +37,11 @@ const MAX_REFINEMENTS_PER_SEGMENT = positiveInteger(process.env.MAX_REFINEMENTS_
 const MAX_CONCURRENT_JOBS = positiveInteger(process.env.MAX_CONCURRENT_JOBS, "MAX_CONCURRENT_JOBS", 1, 4);
 const DOWNLOAD_TIMEOUT_MS = positiveInteger(process.env.SOURCE_DOWNLOAD_TIMEOUT_MINUTES, "SOURCE_DOWNLOAD_TIMEOUT_MINUTES", 360, 720) * 60 * 1000;
 const MIN_CLIP_SCORE = boundedNumber(process.env.MIN_CLIP_SCORE, "MIN_CLIP_SCORE", 55, 0, 100);
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+const ANALYSIS_CONCURRENCY = positiveInteger(process.env.ANALYSIS_CONCURRENCY, "ANALYSIS_CONCURRENCY", 2, 4);
+// Mengunduh dari TikTok, Instagram, dll. umumnya dilarang ketentuan platform, jadi mati secara default.
+const PLATFORM_DOWNLOADS = process.env.ENABLE_PLATFORM_DOWNLOADS === "1";
+const MAX_YOUTUBE_SECONDS = 12 * 60 * 60;
 const JOB_TTL_MS = positiveInteger(process.env.JOB_TTL_HOURS, "JOB_TTL_HOURS", 72, 720) * 60 * 60 * 1000;
 const UPLOAD_DIR = path.join(ROOT, "uploads");
 const TEMP_DIR = path.join(UPLOAD_DIR, "tmp");
@@ -91,6 +98,8 @@ app.use(express.static(PUBLIC_DIR, { index: "index.html", dotfiles: "deny" }));
 app.use("/outputs", express.static(OUTPUT_DIR, { dotfiles: "deny", index: false, maxAge: "1h" }));
 app.use(express.json({ limit: "16kb" }));
 app.locals.resolvePublicHost = undefined;
+app.locals.createEgressProxy = createSafeEgressProxy;
+app.locals.caFile = undefined;
 
 app.get("/api/health", (_req, res) => {
   res.json({
@@ -104,7 +113,9 @@ app.get("/api/health", (_req, res) => {
     segmentSeconds: SEGMENT_SECONDS,
     segmentOverlapSeconds: SEGMENT_OVERLAP_SECONDS,
     sampleFps: SAMPLE_FPS,
-    maxClips: MAX_CLIPS
+    maxClips: MAX_CLIPS,
+    model: GEMINI_MODEL,
+    platformDownloads: PLATFORM_DOWNLOADS
   });
 });
 
@@ -135,15 +146,65 @@ app.post("/api/jobs", async (req, res, next) => {
     } catch (error) {
       return res.status(400).json({ error: error.message || "URL video tidak valid." });
     }
+    const sourceKind = sourceKindOf(validated);
+    let durationSeconds = null;
+    if (sourceKind === "platform" && !PLATFORM_DOWNLOADS) {
+      return res.status(400).json({ error: "Gunakan tautan YouTube, tautan MP4 langsung, atau unggah file. Mengunduh dari platform ini tidak diaktifkan karena dilarang ketentuan platform." });
+    }
+    if (sourceKind === "youtube") {
+      durationSeconds = Number(req.body?.durationSeconds);
+      if (!Number.isFinite(durationSeconds) || durationSeconds < 3 || durationSeconds > MAX_YOUTUBE_SECONDS) {
+        return res.status(400).json({ error: "Durasi video YouTube diperlukan (maksimal 12 jam)." });
+      }
+    }
     job = createJob({
       sourceUrl: validated.url,
+      sourceKind,
       sourceName: validated.videoId ? `YouTube ${validated.videoId}` : validated.host,
       maxClips: requestedClipCount(req.body?.maxClips)
     });
+    if (sourceKind === "youtube") {
+      job.videoId = validated.videoId;
+      job.sourceDuration = durationSeconds;
+    }
     await saveJob(job);
-    res.status(201).json({ id: job.id, filename: job.sourceName });
+    res.status(201).json({ id: job.id, filename: job.sourceName, sourceKind });
   } catch (error) {
     if (job) jobs.delete(job.id);
+    next(error);
+  }
+});
+
+// Opsional untuk job YouTube: lampirkan file asli untuk merender momen yang sudah dipilih.
+app.post("/api/jobs/:id/source", upload.single("video"), async (req, res, next) => {
+  const reject = async (status, error) => {
+    if (req.file?.path) await removeFile(req.file.path);
+    res.status(status).json({ error });
+  };
+  try {
+    const job = jobs.get(req.params.id);
+    if (!job) return await reject(404, "Job tidak ditemukan atau sudah kedaluwarsa.");
+    if (job.sourceKind !== "youtube" || !job.rankingComplete || !job.selectedClips.length ||
+      job.status === "processing" || job.status === "queued") {
+      return await reject(409, "Job ini tidak sedang menunggu file sumber.");
+    }
+    if (!req.file) return await reject(400, "Pilih file video untuk dilampirkan.");
+    const media = await probeMedia(req.file.path).catch(() => null);
+    if (!media) return await reject(400, "File tidak dapat dibaca sebagai video.");
+    if (!(Math.abs(media.duration - job.sourceDuration) <= Math.max(3, job.sourceDuration * 0.002))) {
+      return await reject(400, `Durasi file (${Math.round(media.duration)} detik) tidak cocok dengan video YouTube (${Math.round(job.sourceDuration)} detik), sehingga timestamp akan salah.`);
+    }
+    // Status diubah sebelum await berikutnya agar lampiran ganda ditolak.
+    job.status = "queued";
+    job.error = null;
+    job.sourcePath = req.file.path;
+    job.sourceMetadata = { width: media.width, height: media.height, hasAudio: media.hasAudio };
+    await saveJob(job);
+    queue.push(job.id);
+    res.status(202).json({ id: job.id, status: job.status });
+    pumpQueue();
+  } catch (error) {
+    if (req.file?.path) await removeFile(req.file.path);
     next(error);
   }
 });
@@ -180,11 +241,17 @@ app.post("/api/jobs/:id/process", async (req, res, next) => {
   }
 });
 
-function createJob({ sourcePath = null, sourceUrl = null, sourceName, maxClips }) {
+function sourceKindOf({ videoId, url }) {
+  if (videoId && new URL(url).hostname === "www.youtube.com") return "youtube";
+  return /\.mp4$/i.test(new URL(url).pathname) ? "link" : "platform";
+}
+
+function createJob({ sourcePath = null, sourceUrl = null, sourceKind = "file", sourceName, maxClips }) {
   const job = {
     id: crypto.randomUUID(),
     sourcePath,
     sourceUrl,
+    sourceKind,
     sourceName,
     status: "uploaded",
     stage: sourceUrl ? "validating" : "metadata",
@@ -215,6 +282,14 @@ function publicJob(job) {
     stage: job.stage,
     progress: calculateProgress(job),
     downloadPercent: job.downloadPercent,
+    sourceKind: job.sourceKind,
+    videoId: job.videoId,
+    etaSeconds: job.status === "processing" ? job.etaSeconds ?? null : null,
+    moments: job.sourceKind === "youtube" && job.rankingComplete
+      ? job.selectedClips.map(({ id, title, category, reason, score, start, end }) => ({
+        id, title, category, reason, score, start: roundSeconds(start), end: roundSeconds(end)
+      }))
+      : [],
     sourceDuration: job.sourceDuration,
     segments: segments.map(({ index, start, end, status, candidateCount, error }) => ({
       index, start, end, status, candidateCount, error
@@ -267,15 +342,45 @@ function pumpQueue() {
 }
 
 async function processJob(job) {
-  if (job.sourceUrl && !job.sourcePath) await downloadRemoteSource(job);
-  if (!job.sourcePath || !(await fileExists(job.sourcePath))) {
-    throw new Error("Video sumber tidak ditemukan. Job tidak dapat dilanjutkan.");
+  job.etaSeconds = null;
+  // YouTube tanpa file terlampir: Gemini membaca URL langsung, tidak ada yang diunduh.
+  const youtubeOnly = job.sourceKind === "youtube" && !job.sourcePath;
+  const proxy = job.sourceKind === "link" ? await app.locals.createEgressProxy() : null;
+  try {
+    let input = job.sourcePath;
+    if (proxy) input = await openRemoteSource(job, proxy);
+    else if (job.sourceKind === "platform" && !job.sourcePath) await downloadRemoteSource(job);
+    if (!proxy && !youtubeOnly) {
+      input = job.sourcePath;
+      if (!input || !(await fileExists(input))) {
+        throw new Error("Video sumber tidak ditemukan. Job tidak dapat dilanjutkan.");
+      }
+    }
+    await processSource(job, input, youtubeOnly);
+  } finally {
+    await proxy?.close();
   }
+}
 
-  if (!job.metadataProbed) {
+async function openRemoteSource(job, proxy) {
+  job.stage = "validating";
+  await saveJob(job);
+  const validated = await validateVideoUrl(job.sourceUrl, app.locals.resolvePublicHost);
+  const ca = app.locals.caFile ? await fsp.readFile(app.locals.caFile) : undefined;
+  const { size } = await inspectRemote(validated.url, { proxyUrl: proxy.url, ca });
+  if (size > MAX_SOURCE_BYTES) throw new Error(`Ukuran sumber melebihi batas konfigurasi ${MAX_SOURCE_GB} GB.`);
+  return {
+    url: validated.url,
+    args: ffmpegInputArgs({ caFile: app.locals.caFile }),
+    env: proxyEnv(proxy.url)
+  };
+}
+
+async function processSource(job, input, youtubeOnly) {
+  if (!youtubeOnly && !job.metadataProbed && job.sourceKind !== "youtube") {
     job.stage = "metadata";
     await saveJob(job);
-    const metadata = await probeMedia(job.sourcePath);
+    const metadata = await probeMedia(input);
     if (!Number.isFinite(metadata.duration) || metadata.duration <= 0) {
       throw new Error("Durasi video tidak dapat dibaca. Pastikan FFprobe tersedia dan file valid.");
     }
@@ -288,37 +393,7 @@ async function processJob(job) {
     };
   }
 
-  if (!job.segments.length) {
-    job.segments = planSegments(job.sourceDuration, SEGMENT_SECONDS, SEGMENT_OVERLAP_SECONDS);
-  }
-  job.stage = "analyzing";
-  await saveJob(job);
-
-  const pending = retryableSegments(job.segments);
-  for (const segment of pending) {
-    segment.status = "processing";
-    segment.error = null;
-    await saveJob(job);
-    try {
-      const candidates = await analyzeSegment(job, segment);
-      job.candidates = [
-        ...job.candidates.filter(candidate => candidate.segmentIndex !== segment.index),
-        ...candidates
-      ];
-      segment.candidateCount = candidates.length;
-      segment.status = "completed";
-      await saveJob(job);
-    } catch (error) {
-      segment.status = "failed";
-      segment.error = publicError(error);
-      await saveJob(job);
-      throw error;
-    }
-  }
-
-  if (job.segments.some(segment => segment.status !== "completed")) {
-    throw new Error("Analisis tidak lengkap. Segmen yang gagal harus dilanjutkan sebelum memilih klip.");
-  }
+  if (!job.rankingComplete) await analyzeAllSegments(job, input);
 
   if (!job.rankingComplete) {
     job.stage = "ranking";
@@ -334,8 +409,12 @@ async function processJob(job) {
     await saveJob(job);
   }
 
+  if (youtubeOnly) return;
   job.stage = "rendering";
+  job.etaSeconds = null;
   await saveJob(job);
+  const renderStarted = Date.now();
+  let renderedNow = 0;
   for (const candidate of job.selectedClips) {
     const filename = `${job.id}-${candidate.id}.mp4`;
     const output = path.join(OUTPUT_DIR, filename);
@@ -343,10 +422,11 @@ async function processJob(job) {
     if (existing && await isValidRenderedClip(output)) continue;
 
     await removeFile(output);
-    await renderVerticalClip(job.sourcePath, output, candidate, job.sourceMetadata.hasAudio);
+    await renderVerticalClip(input, output, candidate, job.sourceMetadata.hasAudio);
     const clipMetadata = await probeMedia(output);
     if (clipMetadata.width !== 1080 || clipMetadata.height !== 1920 ||
-      clipMetadata.videoCodec !== "h264" || clipMetadata.audioCodec !== "aac") {
+      clipMetadata.videoCodec !== "h264" || clipMetadata.audioCodec !== "aac" ||
+      !(clipMetadata.duration >= candidate.end - candidate.start - 1.5)) {
       await removeFile(output);
       throw new Error("Klip hasil render tidak memenuhi format MP4 vertikal 1080 × 1920, H.264, AAC.");
     }
@@ -364,8 +444,61 @@ async function processJob(job) {
     };
     job.clips = [...job.clips.filter(item => item.id !== clip.id), clip];
     job.renderedCount = job.clips.length;
+    renderedNow++;
+    job.etaSeconds = remainingSeconds(renderStarted, renderedNow, job.selectedClips.length - job.renderedCount);
     await saveJob(job);
   }
+}
+
+async function analyzeAllSegments(job, input) {
+  if (!job.segments.length) {
+    job.segments = planSegments(job.sourceDuration, SEGMENT_SECONDS, SEGMENT_OVERLAP_SECONDS);
+  }
+  job.stage = "analyzing";
+  await saveJob(job);
+
+  const pending = retryableSegments(job.segments);
+  const total = pending.length;
+  const started = Date.now();
+  let done = 0;
+  let failure = null;
+  const worker = async () => {
+    while (!failure && pending.length) {
+      const segment = pending.shift();
+      segment.status = "processing";
+      segment.error = null;
+      try {
+        await saveJob(job);
+        const candidates = await analyzeSegment(job, input, segment);
+        job.candidates = [
+          ...job.candidates.filter(candidate => candidate.segmentIndex !== segment.index),
+          ...candidates
+        ];
+        segment.candidateCount = candidates.length;
+        segment.status = "completed";
+        done++;
+        job.etaSeconds = remainingSeconds(started, done, total - done);
+        await saveJob(job);
+      } catch (error) {
+        segment.status = "failed";
+        segment.error = publicError(error);
+        failure ||= error;
+        await saveJob(job);
+      }
+    }
+  };
+  // Semua worker ditunggu agar tidak ada proses yang tertinggal saat satu segmen gagal.
+  await Promise.all(Array.from({ length: ANALYSIS_CONCURRENCY }, worker));
+  if (failure) throw failure;
+
+  if (job.segments.some(segment => segment.status !== "completed")) {
+    throw new Error("Analisis tidak lengkap. Segmen yang gagal harus dilanjutkan sebelum memilih klip.");
+  }
+  job.etaSeconds = null;
+}
+
+function remainingSeconds(startedAt, done, remaining) {
+  return done > 0 ? Math.round((Date.now() - startedAt) / 1000 / done * remaining) : null;
 }
 
 async function downloadRemoteSource(job) {
@@ -474,68 +607,79 @@ async function downloadRemoteSource(job) {
   }
 }
 
-async function analyzeSegment(job, segment) {
-  const segmentPath = path.join(TEMP_DIR, `${job.id}-segment-${segment.index}.mp4`);
-  await removeFile(segmentPath);
+async function analyzeWindow(job, input, start, end, mode, fps, name) {
+  if (job.sourceKind === "youtube") return analyzeYouTubeWindow(job, start, end, mode, fps);
+  const clipPath = path.join(TEMP_DIR, `${job.id}-${name}.mp4`);
+  await removeFile(clipPath);
   try {
-    await extractAnalysisClip(job.sourcePath, segmentPath, segment.start, segment.end, SAMPLE_FPS);
-    const firstPass = await analyzeMediaFile(
-      segmentPath,
-      segment.start,
-      segment.end,
-      job.sourceDuration,
-      "scan",
-      SAMPLE_FPS
-    );
-    const segmentBounds = { start: segment.start, end: segment.end };
-    let candidates = validateSegmentCandidates(firstPass, segmentBounds, job.sourceDuration, `s${segment.index}`);
-    candidates = candidates.map(candidate => ({ ...candidate, segmentIndex: segment.index }));
-
-    const refinementTargets = candidates
-      .filter(candidate => candidate.score >= MIN_CLIP_SCORE)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, MAX_REFINEMENTS_PER_SEGMENT);
-    for (const candidate of refinementTargets) {
-      const refined = await refineCandidate(job, candidate, segment);
-      if (!refined) continue;
-      Object.assign(candidate, refined, {
-        id: candidate.id,
-        segmentIndex: segment.index
-      });
+    await extractAnalysisClip(input, clipPath, start, end, fps);
+    // Koneksi putus bisa menghasilkan potongan pendek; jangan anggap itu sudah dianalisis.
+    const { duration } = await probeMedia(clipPath);
+    if (!(duration >= end - start - 3)) {
+      throw new Error(`Segmen ${Math.round(start)}–${Math.round(end)} detik tidak terbaca utuh. Koneksi ke sumber terputus atau file terpotong.`);
     }
-    return candidates;
+    return await analyzeMediaFile(clipPath, start, end, job.sourceDuration, mode, fps);
   } finally {
-    await removeFile(segmentPath);
+    await removeFile(clipPath);
   }
 }
 
-async function refineCandidate(job, candidate, segment) {
+async function analyzeSegment(job, input, segment) {
+  const firstPass = await analyzeWindow(job, input, segment.start, segment.end, "scan", SAMPLE_FPS, `segment-${segment.index}`);
+  const segmentBounds = { start: segment.start, end: segment.end };
+  let candidates = validateSegmentCandidates(firstPass, segmentBounds, job.sourceDuration, `s${segment.index}`);
+  candidates = candidates.map(candidate => ({ ...candidate, segmentIndex: segment.index }));
+
+  const refinementTargets = candidates
+    .filter(candidate => candidate.score >= MIN_CLIP_SCORE)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, MAX_REFINEMENTS_PER_SEGMENT);
+  for (const candidate of refinementTargets) {
+    const refined = await refineCandidate(job, input, candidate, segment);
+    if (!refined) continue;
+    Object.assign(candidate, refined, {
+      id: candidate.id,
+      segmentIndex: segment.index
+    });
+  }
+  return candidates;
+}
+
+async function refineCandidate(job, input, candidate, segment) {
   const windowStart = Math.max(segment.start, candidate.start - 10);
   const windowEnd = Math.min(segment.end, candidate.end + 10);
   if (windowEnd - windowStart < 3) return null;
-  const focusedPath = path.join(TEMP_DIR, `${job.id}-refine-${candidate.id}.mp4`);
-  await removeFile(focusedPath);
-  try {
-    const denseFps = Math.min(4, SAMPLE_FPS * 2);
-    await extractAnalysisClip(job.sourcePath, focusedPath, windowStart, windowEnd, denseFps);
-    const refinedCandidates = await analyzeMediaFile(
-      focusedPath,
-      windowStart,
-      windowEnd,
-      job.sourceDuration,
-      "refine",
-      denseFps
-    );
-    const mapped = validateSegmentCandidates(
-      refinedCandidates,
-      { start: windowStart, end: windowEnd },
-      job.sourceDuration,
-      `${candidate.id}-r`
-    );
-    return mapped.sort((a, b) => overlapDistance(a, candidate) - overlapDistance(b, candidate))[0] || null;
-  } finally {
-    await removeFile(focusedPath);
-  }
+  const denseFps = Math.min(4, SAMPLE_FPS * 2);
+  const refinedCandidates = await analyzeWindow(job, input, windowStart, windowEnd, "refine", denseFps, `refine-${candidate.id}`);
+  const mapped = validateSegmentCandidates(
+    refinedCandidates,
+    { start: windowStart, end: windowEnd },
+    job.sourceDuration,
+    `${candidate.id}-r`
+  );
+  return mapped.sort((a, b) => overlapDistance(a, candidate) - overlapDistance(b, candidate))[0] || null;
+}
+
+// Fitur resmi Gemini (pratinjau): video YouTube publik dibaca langsung dari URL.
+async function analyzeYouTubeWindow(job, start, end, mode, fps) {
+  const client = getAiClient();
+  const from = Math.floor(start);
+  const to = Math.ceil(end);
+  const result = await retryGemini(() => client.models.generateContent({
+    model: GEMINI_MODEL,
+    contents: [{
+      role: "user",
+      parts: [
+        {
+          fileData: { fileUri: job.sourceUrl, mimeType: "video/mp4" },
+          videoMetadata: { startOffset: `${from}s`, endOffset: `${to}s`, fps }
+        },
+        { text: `${analysisPrompt(end - start, job.sourceDuration, mode, fps)}\nPENTING: segmen ini adalah detik ${from} sampai ${to} dari video asli. Tulis "start" dan "end" sebagai detik ABSOLUT video asli (antara ${from} dan ${to}), bukan relatif terhadap segmen.` }
+      ]
+    }],
+    config: { responseMimeType: "application/json", responseSchema: candidateSchema() }
+  }));
+  return toSegmentTime(parseCandidates(result.text), start, end);
 }
 
 async function analyzeMediaFile(file, sourceStart, sourceEnd, videoDuration, mode, sampleFps) {
@@ -558,9 +702,9 @@ async function analyzeMediaFile(file, sourceStart, sourceEnd, videoDuration, mod
     }
 
     const result = await retryGemini(() => client.models.generateContent({
-      model: "gemini-2.5-flash",
+      model: GEMINI_MODEL,
       contents: [
-        { fileData: { fileUri: remote.uri, mimeType: remote.mimeType } },
+        { fileData: { fileUri: remote.uri, mimeType: remote.mimeType }, videoMetadata: { fps: sampleFps } },
         { text: analysisPrompt(sourceEnd - sourceStart, videoDuration, mode, sampleFps) }
       ],
       config: {
@@ -586,7 +730,7 @@ async function rankCandidates(candidates, maxClips) {
     id, start: roundSeconds(start), end: roundSeconds(end), title, category, reason, scores, score
   }));
   const result = await retryGemini(() => client.models.generateContent({
-    model: "gemini-2.5-flash",
+    model: GEMINI_MODEL,
     contents: [{
       text: `Bandingkan SEMUA ${compact.length} kandidat berikut sebagai satu daftar global dari seluruh rekaman gameplay. Jangan memprioritaskan kandidat yang ditemukan lebih dulu atau belakangan.
 Pilih maksimal ${maxClips} momen paling menarik untuk Shorts, TikTok, atau Reels. Utamakan skor kualitas gabungan, aksi dan tingkat kesulitan, kejelasan, payoff, daya tarik penonton, konteks mandiri, serta kualitas audio/visual. Gabungkan momen yang memang satu rangkaian, tetapi hindari duplikasi timestamp. Jangan memilih kandidat dengan skor akhir di bawah ${MIN_CLIP_SCORE}; bila tidak ada yang cukup kuat, kembalikan daftar kosong.
@@ -690,23 +834,30 @@ function parseJson(text, errorMessage) {
 }
 
 function extractAnalysisClip(input, output, start, end, fps) {
+  const source = mediaInput(input);
   const args = [
-    "-hide_banner", "-loglevel", "error", "-ss", String(start), "-i", input,
+    "-hide_banner", "-loglevel", "error", "-ss", String(start), ...source.args, "-i", source.path,
     "-t", String(end - start), "-map", "0:v:0", "-map", "0:a:0?",
-    "-vf", `fps=${fps},scale=768:768:force_original_aspect_ratio=decrease`,
+    "-vf", `fps=${fps},scale=768:768:force_original_aspect_ratio=decrease:force_divisible_by=2`,
     "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
     "-c:a", "aac", "-b:a", "48k", "-ar", "16000", "-ac", "1",
     "-threads", "1", "-movflags", "+faststart", "-y", output
   ];
-  return runCommand(FFMPEG_PATH, args, { timeoutMs: 30 * 60 * 1000, maxOutputBytes: 64 * 1024 }).then(() => undefined);
+  return runCommand(FFMPEG_PATH, args, { timeoutMs: 30 * 60 * 1000, maxOutputBytes: 64 * 1024, env: source.env }).then(() => undefined);
+}
+
+// Sumber berupa path file, atau { url, args, env } untuk MP4 jarak jauh.
+function mediaInput(input) {
+  return typeof input === "string" ? { path: input, args: [], env: {} } : { path: input.url, args: input.args, env: input.env };
 }
 
 async function probeMedia(input) {
+  const source = mediaInput(input);
   const result = await runCommand(FFPROBE_PATH, [
     "-v", "error",
     "-show_entries", "format=duration:stream=codec_type,codec_name,width,height",
-    "-of", "json", input
-  ], { timeoutMs: 30_000, maxOutputBytes: 256 * 1024 });
+    "-of", "json", ...source.args, source.path
+  ], { timeoutMs: 120_000, maxOutputBytes: 256 * 1024, env: source.env });
   let data;
   try {
     data = JSON.parse(result.stdout);
@@ -728,9 +879,10 @@ async function probeMedia(input) {
 }
 
 async function renderVerticalClip(input, output, candidate, hasAudio) {
-  const filters = "[0:v]split=2[bg][fg];[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=24:12[background];[fg]scale=1080:1920:force_original_aspect_ratio=decrease[foreground];[background][foreground]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[outv]";
+  const filters = "[0:v]split=2[bg][fg];[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,scale=270:480,boxblur=6:6,scale=1080:1920[background];[fg]scale=1080:1920:force_original_aspect_ratio=decrease[foreground];[background][foreground]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[outv]";
+  const source = mediaInput(input);
   const args = [
-    "-hide_banner", "-loglevel", "error", "-ss", String(candidate.start), "-i", input
+    "-hide_banner", "-loglevel", "error", "-ss", String(candidate.start), ...source.args, "-i", source.path
   ];
   if (!hasAudio) {
     args.push("-f", "lavfi", "-t", String(candidate.end - candidate.start), "-i", "anullsrc=channel_layout=stereo:sample_rate=48000");
@@ -747,7 +899,7 @@ async function renderVerticalClip(input, output, candidate, hasAudio) {
     "-movflags", "+faststart", "-threads", "2",
     "-f", "mp4", "-y", output
   );
-  await runCommand(FFMPEG_PATH, args, { timeoutMs: 60 * 60 * 1000, maxOutputBytes: 128 * 1024 });
+  await runCommand(FFMPEG_PATH, args, { timeoutMs: 60 * 60 * 1000, maxOutputBytes: 128 * 1024, env: source.env });
 }
 
 async function isValidRenderedClip(file) {
@@ -791,7 +943,8 @@ function runCommand(command, args, {
   maxOutputBytes,
   onOutput,
   captureOutput = true,
-  fileSizeLimit
+  fileSizeLimit,
+  env: extraEnv
 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
@@ -805,7 +958,8 @@ function runCommand(command, args, {
         http_proxy: "",
         https_proxy: "",
         all_proxy: "",
-        no_proxy: ""
+        no_proxy: "",
+        ...extraEnv
       },
       stdio: ["ignore", "pipe", "pipe"]
     });
@@ -908,6 +1062,7 @@ async function restoreJobs() {
         await removeFile(filepath);
         continue;
       }
+      job.sourceKind ||= !job.sourceUrl ? "file" : /\.mp4(\?|$)/i.test(job.sourceUrl) ? "link" : "platform";
       if (job.sourcePath && path.dirname(job.sourcePath) !== UPLOAD_DIR) {
         job.sourcePath = null;
       }
@@ -984,7 +1139,7 @@ function publicError(error) {
 }
 
 function safeErrorMessage(error) {
-  const message = error instanceof Error ? error.message : "";
+  const message = redactUrls(error instanceof Error ? error.message : "");
   const key = process.env.GEMINI_API_KEY;
   return key ? message.replaceAll(key, "[redacted]") : message;
 }

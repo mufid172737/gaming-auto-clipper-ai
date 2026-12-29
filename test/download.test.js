@@ -14,6 +14,7 @@ echo "ERROR: [youtube] AbCdEfGhI_0: Sign in to confirm you're not a bot." >&2
 exit 1
 `, { mode: 0o755 });
 process.env.NODE_ENV = "test";
+process.env.ENABLE_PLATFORM_DOWNLOADS = "1";
 process.env.YT_DLP_PATH = fake;
 process.env.GEMINI_API_KEY = "test-key";
 
@@ -34,7 +35,7 @@ test("a failed download shows the real yt-dlp cause on the job", async context =
   const created = await (await fetch(`${baseURL}/api/jobs`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ url: "https://youtu.be/AbCdEfGhI_0" })
+    body: JSON.stringify({ url: "https://www.twitch.tv/videos/123" })
   })).json();
   await fetch(`${baseURL}/api/jobs/${created.id}/process`, { method: "POST" });
 

@@ -1,25 +1,31 @@
 # Gaming Auto Clipper AI
 
-Editor highlight gameplay berbasis Gemini untuk mengunggah video atau menganalisis tautan YouTube, TikTok, Facebook, Instagram, Twitch, X, dan URL MP4 langsung. Video dipindai dari awal sampai akhir dalam segmen ber-overlap, semua kandidat diberi skor, lalu kandidat terbaik dirender menjadi MP4 vertikal untuk Shorts, TikTok, dan Reels.
+Editor highlight gameplay berbasis Gemini. Video dipindai dari awal sampai akhir dalam segmen ber-overlap, semua kandidat diberi skor dan dibandingkan secara global, lalu kandidat terbaik dirender menjadi MP4 vertikal 1080 × 1920.
+
+## Jenis sumber
+
+| Sumber | Yang terjadi | Hasil |
+| --- | --- | --- |
+| Tautan MP4 langsung (HTTPS) | FFmpeg membaca bagian yang dibutuhkan lewat HTTP Range; sumber tidak disimpan di server. | Klip MP4 otomatis |
+| Unggah file | File disimpan sementara di server. | Klip MP4 |
+| Tautan YouTube publik | Gemini menganalisis langsung dari URL; video tidak diunduh. | Daftar momen dan pratinjau; MP4 hanya setelah file asli dilampirkan |
+| TikTok, Instagram, Facebook, Twitch, X | Ditolak, karena mengunduhnya umumnya dilarang ketentuan platform. | Set `ENABLE_PLATFORM_DOWNLOADS=1` hanya untuk konten yang berizin diunduh |
 
 ## Alur analisis
 
-1. Memvalidasi file atau URL video. Tautan harus HTTPS dan dari platform yang didukung atau berakhiran `.mp4`; kredensial, port khusus, alamat IP langsung, dan semua alamat IPv4/IPv6 nonpublik ditolak.
-2. Mengunduh sumber URL dengan `yt-dlp` melalui proxy egress terbatas ke HTTPS dan alamat publik, ke disk sementara; video tidak dimuat penuh ke RAM. Format hingga 1080p diutamakan (sisi terpendek), dengan audio AAC bila tersedia.
-3. Membaca durasi dan metadata dengan FFprobe.
-4. Membagi timeline menjadi segmen 300 detik dengan overlap 30 detik secara default. Semua waktu dari detik 0 sampai durasi terakhir mendapat cakupan.
-5. Mengirim setiap segmen ke Gemini secara bergantian. Video visual disampling 2 FPS dan audio disertakan; sampai dua kandidat berintensitas tinggi per segmen mendapat pemeriksaan fokus ulang pada 4 FPS.
-6. Memberi skor pada intensitas, kesulitan/keunikan, kejelasan, payoff, daya tarik, konteks mandiri, dan kualitas audio/visual.
-7. Menggabungkan kandidat duplikat lintas batas segmen, lalu meminta Gemini membandingkan daftar kandidat lengkap secara global dan memilih maksimal jumlah klip yang diminta.
-8. Merender H.264 + AAC MP4 1080 × 1920. Video sumber ditampilkan utuh di atas latar terisi blur agar aksi di tepi layar tidak terpotong.
+1. Memvalidasi file atau URL. Tautan harus HTTPS; kredensial, port khusus, alamat IP langsung, dan alamat nonpublik ditolak, termasuk pada setiap redirect. Koneksi keluar FFmpeg lewat proxy egress lokal dengan verifikasi sertifikat.
+2. Membagi timeline menjadi segmen 300 detik dengan overlap 30 detik.
+3. Menganalisis beberapa segmen sekaligus (`ANALYSIS_CONCURRENCY`). Video disampling 2 FPS dengan audio; kandidat kuat diperiksa ulang pada 4 FPS. Potongan yang terbaca tidak utuh membuat segmen gagal.
+4. Memberi skor tujuh dimensi, menggabungkan duplikat, lalu meminta Gemini memeringkat semua kandidat secara global.
+5. Merender H.264 + AAC MP4 1080 × 1920 dengan video utuh di atas latar blur. Klip tampil satu per satu saat selesai.
 
-Progres dihitung dari persentase unduhan aktual, jumlah segmen yang selesai, dan jumlah klip yang benar-benar dirender. Jika segmen gagal, job ditandai gagal dan hasil tidak dinyatakan lengkap. Job dapat dilanjutkan; segmen yang sudah selesai dan kandidatnya disimpan ke disk lokal agar tidak perlu dianalisis ulang.
+Jika satu segmen gagal, job gagal dan hasil tidak dinyatakan lengkap. Saat dilanjutkan, segmen yang sudah selesai tidak dianalisis ulang.
 
 ## Persyaratan
 
 - Node.js 22 atau lebih baru (juga dipakai yt-dlp sebagai runtime JavaScript).
 - FFmpeg dengan encoder `libx264` dan FFprobe.
-- `yt-dlp[default]` versi 2026.12.12, termasuk `yt-dlp-ejs` (dipasang oleh Docker), untuk sumber URL; upload file tidak memerlukannya. Instalasi lokal: `pip install "yt-dlp[default]==2026.12.12"`.
+- `yt-dlp[default]` versi 2026.12.12, termasuk `yt-dlp-ejs` (dipasang oleh Docker), hanya bila `ENABLE_PLATFORM_DOWNLOADS=1`. Instalasi lokal: `pip install "yt-dlp[default]==2026.12.12"`.
 - Gemini API key dan koneksi keluar ke Gemini Files API/model.
 - Disk writable untuk video, file segmen sementara, job, dan klip hasil.
 
@@ -41,10 +47,13 @@ npm start
 
 Pastikan `ffmpeg`, `ffprobe`, dan `yt-dlp` tersedia melalui `PATH`, atau tetapkan path eksplisit pada environment. Buka `http://localhost:3000`. Endpoint `/api/health` menunjukkan kemampuan runtime tanpa mengembalikan API key.
 
-## Keterbatasan unduhan
+## Keterbatasan
 
-- YouTube dapat meminta verifikasi bot untuk IP server cloud. Aplikasi menampilkan penyebabnya dan tidak mencoba melewatinya (tanpa cookies, CAPTCHA solver, atau sejenisnya). Gunakan unggah file sebagai alternatif.
-- Selama penggabungan video dan audio, pemantau disk ikut menghitung file sementara hasil gabungan, sehingga sumber yang lebih besar dari sekitar separuh `MAX_SOURCE_GB` dapat dihentikan.
+- Tautan MP4 harus publik dan mendukung HTTP Range. Tautan bertanda tangan yang kedaluwarsa di tengah proses membuat job gagal.
+- Dukungan URL YouTube di Gemini masih pratinjau: hanya video publik, dan paket gratis dibatasi 8 jam video YouTube per hari.
+- Durasi video YouTube dibaca oleh pemutar YouTube di browser (atau diisi manual). Cakupan "seluruh video" bergantung pada angka itu.
+- File yang dilampirkan untuk job YouTube hanya dicocokkan durasinya, bukan isinya.
+- Antrean berjalan di satu proses; tanpa volume, job dan klip hilang saat redeploy.
 
 ## Environment dan batas sumber daya
 
@@ -60,6 +69,9 @@ Pastikan `ffmpeg`, `ffprobe`, dan `yt-dlp` tersedia melalui `PATH`, atau tetapka
 | `ANALYSIS_OVERLAP_SECONDS` | `30` | Overlap antarsemen (1–120 detik); harus kurang dari setengah durasi segmen. |
 | `ANALYSIS_SAMPLE_FPS` | `2` | Sampling visual seluruh timeline (1–4 FPS). Kandidat kuat dipindai ulang hingga 4 FPS. |
 | `MAX_REFINEMENTS_PER_SEGMENT` | `2` | Batas pemeriksaan fokus ulang per segmen. |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Model analisis dan pemeringkatan. |
+| `ANALYSIS_CONCURRENCY` | `2` | Segmen yang dianalisis bersamaan (1–4). |
+| `ENABLE_PLATFORM_DOWNLOADS` | mati | `1` mengaktifkan unduhan `yt-dlp` dari platform. |
 | `MAX_CONCURRENT_JOBS` | `1` | Antrean proses untuk menjaga RAM/CPU (1–4). |
 | `SOURCE_DOWNLOAD_TIMEOUT_MINUTES` | `360` | Timeout unduh sumber URL, dapat dikonfigurasi (1–720 menit). |
 | `JOB_TTL_HOURS` | `72` | Masa simpan job/hasil sebelum pembersihan. |
@@ -85,7 +97,8 @@ Container memasang FFmpeg/FFprobe dan `yt-dlp`, menggunakan Node 22, serta menja
 ## API
 
 - `POST /api/upload` — multipart field `video`, opsional field `maxClips`.
-- `POST /api/jobs` — JSON `{ "url": "https://youtu.be/VIDEO_ID", "maxClips": 8 }` untuk URL video dari platform yang didukung atau tautan MP4 langsung.
+- `POST /api/jobs` — JSON `{ "url", "maxClips", "durationSeconds" }`; `durationSeconds` wajib untuk YouTube.
+- `POST /api/jobs/:id/source` — multipart field `video`: file asli untuk merender momen job YouTube.
 - `POST /api/jobs/:id/process` — mulai atau lanjutkan job. Segmen selesai tidak dianalisis ulang.
 - `GET /api/jobs/:id` — progres, status tiap segmen, kandidat, dan tautan klip.
 - `GET /api/health` — konfigurasi runtime tanpa rahasia.
@@ -99,3 +112,5 @@ docker build -t gaming-auto-clipper-ai .
 ```
 
 Unit test mencakup cakupan timeline tanpa gap, overlap segmen, skor tujuh dimensi, validasi timestamp, deduplikasi kandidat, pemeringkatan, progres berbasis hasil, pemulihan segmen, dan penolakan SSRF IPv4/IPv6. Pemrosesan sebenarnya tetap bergantung pada URL yang dapat diakses, `yt-dlp`, kapasitas disk/CPU, Gemini API key, dan kuota/latensi layanan.
+
+`test/pipeline.test.js` memakai FFmpeg asli dan server HTTPS lokal dengan Gemini tiruan (perlu `ffmpeg`, `ffprobe`, `openssl`; `LONG_SECONDS` mengatur durasi video panjang).

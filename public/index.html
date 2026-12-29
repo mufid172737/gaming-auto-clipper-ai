@@ -127,6 +127,13 @@
     .download:hover { background: rgba(82, 224, 240, .09); }
     .notice { margin: 17px 0 0; color: #8593a9; font-size: 12px; line-height: 1.6; }
     .error { color: #ff9aab !important; }
+    .yt-frame { margin-top: 18px; aspect-ratio: 16 / 9; width: 100%; max-width: 560px; }
+    .yt-frame iframe { width: 100%; height: 100%; border: 0; border-radius: 12px; }
+    .duration-field { margin-top: 12px; }
+    .attach { margin-bottom: 14px; padding: 14px; border: 1px solid var(--line); border-radius: 12px; font-size: 13px; color: var(--muted); }
+    .attach input { display: block; margin: 10px 0; max-width: 100%; }
+    .watch { cursor: pointer; background: transparent; }
+    [hidden] { display: none !important; }
     footer { padding-top: 22px; color: #718099; font-size: 11px; text-align: center; }
     @media (max-width: 560px) {
       .shell { width: min(100% - 22px, 1000px); padding-top: 17px; }
@@ -169,8 +176,12 @@
           </div>
           <div id="urlSource" hidden>
             <label for="videoUrl">URL video</label>
-            <input class="url-input" id="videoUrl" type="url" inputmode="url" placeholder="Tautan YouTube, TikTok, Twitch, atau MP4 langsung" autocomplete="url" disabled>
-            <p class="source-note">Mendukung VOD dan rekaman live yang sudah selesai dipublikasikan. Playlist dan live yang sedang berlangsung tidak didukung.</p>
+            <input class="url-input" id="videoUrl" type="url" inputmode="url" placeholder="Tautan YouTube publik atau MP4 langsung (https)" autocomplete="url" disabled>
+            <p class="source-note">Tautan MP4 langsung menghasilkan klip MP4 otomatis. Tautan YouTube publik menghasilkan daftar momen terbaik; YouTube tidak mengizinkan videonya diunduh, jadi MP4 butuh file aslinya.</p>
+            <div class="duration-field" id="durationField" hidden>
+              <label for="durationInput">Durasi video (jam:menit:detik)</label>
+              <input class="url-input" id="durationInput" type="text" placeholder="1:25:30">
+            </div>
           </div>
           <div class="clip-settings">
             <label for="clipCount">Jumlah klip terbaik</label>
@@ -183,6 +194,7 @@
             <button class="primary" id="go" type="submit"><span aria-hidden="true">✦</span> Analisis seluruh gameplay</button>
           </div>
         </form>
+        <div class="yt-frame" id="ytFrame" hidden><div id="ytPlayer"></div></div>
         <div class="status-wrap" id="statusWrap">
           <div class="status-line"><span id="statusIcon" aria-hidden="true">◌</span><span id="status" aria-live="polite">Menunggu video…</span></div>
           <progress id="progress" max="100" value="0" aria-label="Progress pemrosesan video"></progress>
@@ -194,10 +206,15 @@
           <button class="retry" id="retry" type="button">Lanjutkan dari segmen yang belum selesai</button>
         </div>
         <section class="results" id="results" hidden aria-live="polite">
-          <div class="results-heading"><h2>Klip hasil analisis</h2><span class="count" id="clipCount"></span></div>
+          <div class="results-heading"><h2 id="resultsTitle">Klip hasil analisis</h2><span class="count" id="resultCount"></span></div>
+          <form class="attach" id="attach" hidden>
+            Punya file asli video ini? Lampirkan untuk membuat MP4 9:16 dari momen di bawah tanpa analisis ulang (opsional).
+            <input id="attachFile" type="file" accept=".mp4,.webm,.mov,.mkv" required>
+            <button class="primary" type="submit">Buat klip MP4</button>
+          </form>
           <div class="clip-list" id="clipList"></div>
         </section>
-        <p class="notice">Tautan menerima video publik dari YouTube, TikTok, Facebook, Instagram, Twitch, X, atau URL MP4 langsung, dengan validasi host dan alamat IPv4/IPv6. Analisis mencakup semua segmen video beserta overlap; segmen dengan aktivitas tinggi disampling ulang lebih rapat. Kapasitas durasi praktis mengikuti batas disk, CPU, kuota Gemini, serta batas waktu hosting. Hanya gunakan konten yang kamu miliki atau berizin.</p>
+        <p class="notice">Analisis mencakup semua segmen video beserta overlap. Jika ada segmen yang gagal, hasil tidak dinyatakan lengkap. Hanya gunakan konten yang kamu miliki atau berizin.</p>
       </section>
     </main>
     <footer>GAMING AUTO CLIPPER AI · Dibuat untuk momen yang layak ditonton ulang</footer>
@@ -238,11 +255,9 @@
       statusWrap.classList.add("visible");
       request(`/api/jobs/${encodeURIComponent(savedJobId)}`).then(job => {
         progress.value = job.progress;
-        renderStages(job.stage, job.segments);
+        renderStages(job.stage, job.segments, job.sourceKind, job.moments?.length > 0 && !job.clips.length);
         if (job.status === "completed") {
-          if (job.clips.length) showClips(job.clips);
-          setStatus(`Pekerjaan dipulihkan · ${job.clips.length} klip siap diunduh.`, 100);
-          localStorage.removeItem("clipforge-job-id");
+          finishJob(job);
         } else if (job.status === "failed") {
           showFailure(job.error || "Pekerjaan sebelumnya gagal.");
           retryButton.classList.add("visible");
@@ -351,11 +366,19 @@
           body.append("maxClips", maxClips);
           created = await uploadVideo(body);
         } else {
+          const videoId = youtubeId(urlInput.value.trim());
+          let durationSeconds;
+          if (videoId) {
+            setStatus("Membaca durasi video dari pemutar YouTube…", 0);
+            durationSeconds = await durationFor(videoId);
+          } else {
+            document.querySelector("#ytFrame").hidden = true;
+          }
           setStatus("Memvalidasi tautan video dan alamat jaringan…", 1);
           created = await request("/api/jobs", {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ url: urlInput.value.trim(), maxClips })
+            body: JSON.stringify({ url: urlInput.value.trim(), maxClips, durationSeconds })
           });
         }
         activeJobId = created.id;
@@ -380,10 +403,10 @@
       if (!response.ok) throw new Error(data.error || `Permintaan gagal (${response.status}).`);
       return data;
     }
-    function uploadVideo(body) {
+    function uploadVideo(body, url = "/api/upload") {
       return new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
-        xhr.open("POST", "/api/upload");
+        xhr.open("POST", url);
         xhr.upload.addEventListener("progress", event => {
           if (!event.lengthComputable) return;
           const ratio = event.loaded / event.total;
@@ -416,8 +439,11 @@
         progress.value = job.progress;
         const stage = stages.find(([key]) => key === job.stage)?.[1] || job.stage;
         const segmentStatus = job.totalSegments ? ` · Segmen ${job.completedSegments}/${job.totalSegments}` : "";
-        setStatus(`${stage}${segmentStatus} · ${job.progress}%`, job.progress);
-        renderStages(job.stage, job.segments);
+        const eta = job.etaSeconds != null ? ` · sisa tahap ini ±${formatTime(job.etaSeconds)}` : "";
+        const rendered = job.stage === "rendering" && job.clips.length ? ` · ${job.clips.length} klip jadi` : "";
+        setStatus(`${stage}${segmentStatus}${rendered} · ${job.progress}%${eta}`, job.progress);
+        if (job.clips.length) showClips(job.clips);
+        renderStages(job.stage, job.segments, job.sourceKind, job.moments?.length > 0 && !job.clips.length);
         if (job.status === "failed") {
           showFailure(job.error || "Pekerjaan gagal.");
           retryButton.classList.add("visible");
@@ -425,25 +451,52 @@
         }
       } while (job.status !== "completed");
 
-      if (!job.clips.length) {
-        setStatus("Analisis seluruh video selesai, tetapi tidak ada momen yang memenuhi skor kualitas.", 100);
-        statusIcon.textContent = "✓";
+      finishJob(job);
+    }
+    function finishJob(job) {
+      if (job.clips.length) {
+        showClips(job.clips);
+        setStatus(`Selesai · ${job.clips.length} klip terbaik siap diunduh.`, 100);
         localStorage.removeItem("clipforge-job-id");
-        return;
+      } else if (job.moments?.length) {
+        // Job dipertahankan agar file asli masih bisa dilampirkan setelah halaman dimuat ulang.
+        showMoments(job);
+        setStatus(`Seluruh video dianalisis · ${job.moments.length} momen terbaik ditemukan.`, 100);
+      } else {
+        setStatus("Analisis seluruh video selesai, tetapi tidak ada momen yang memenuhi skor kualitas.", 100);
+        localStorage.removeItem("clipforge-job-id");
       }
-      showClips(job.clips);
-      setStatus(`Selesai · ${job.clips.length} klip terbaik siap diunduh.`, 100);
       statusIcon.textContent = "✓";
-      localStorage.removeItem("clipforge-job-id");
+    }
+    function showMoments(job) {
+      document.querySelector("#resultsTitle").textContent = "Momen terbaik";
+      document.querySelector("#resultCount").textContent = `${job.moments.length} momen`;
+      document.querySelector("#attach").hidden = false;
+      clipList.replaceChildren(...job.moments.map((moment, index) => {
+        const card = momentCard(moment, index);
+        const watch = document.createElement("button");
+        watch.type = "button";
+        watch.className = "download watch";
+        watch.textContent = "▶ Tonton momen";
+        watch.addEventListener("click", async () => {
+          const player = await loadPlayer(job.videoId);
+          player.loadVideoById({ videoId: job.videoId, startSeconds: moment.start, endSeconds: moment.end });
+          document.querySelector("#ytFrame").scrollIntoView({ behavior: "smooth", block: "center" });
+        });
+        card.append(watch);
+        return card;
+      }));
+      results.hidden = false;
     }
     function showFailure(message) {
       setStatus(message || "Pemrosesan gagal. Coba lanjutkan pekerjaan.", progress.value);
       status.classList.add("error");
       statusIcon.textContent = "!";
     }
-    function renderStages(current, segments) {
-      const currentIndex = stages.findIndex(([key]) => key === current);
-      document.querySelector("#stageList").replaceChildren(...stages.map(([key, label], index) => {
+    function renderStages(current, segments, kind, momentsOnly) {
+      const shown = stages.filter(([key]) => (key !== "downloading" || kind === "platform") && (key !== "rendering" || !momentsOnly));
+      const currentIndex = shown.findIndex(([key]) => key === current);
+      document.querySelector("#stageList").replaceChildren(...shown.map(([key, label], index) => {
         const item = document.createElement("li");
         item.textContent = label;
         if (index < currentIndex) item.className = "done";
@@ -479,33 +532,129 @@
       const seconds = Number(value) || 0;
       return `${formatTime(seconds)}.${String(Math.floor((seconds % 1) * 100)).padStart(2, "0")}`;
     }
+    function momentCard(clip, index) {
+      const card = document.createElement("article");
+      card.className = "clip";
+      const top = document.createElement("div");
+      top.className = "clip-top";
+      const title = document.createElement("h3");
+      title.textContent = `${index + 1}. ${clip.title}`;
+      const time = document.createElement("time");
+      time.textContent = `${formatTimestamp(clip.start)} – ${formatTimestamp(clip.end)}`;
+      top.append(title, time);
+      const score = document.createElement("div");
+      score.className = "clip-score";
+      score.textContent = `${clip.category} · Skor AI ${clip.score}/100`;
+      const reason = document.createElement("p");
+      reason.textContent = clip.reason || `Durasi ${Math.round(clip.end - clip.start)} detik`;
+      card.append(top, score, reason);
+      return card;
+    }
     function showClips(clips) {
-      document.querySelector("#clipCount").textContent = `${clips.length} klip`;
-      for (const [index, clip] of clips.entries()) {
-        const card = document.createElement("article");
-        card.className = "clip";
-        const top = document.createElement("div");
-        top.className = "clip-top";
-        const title = document.createElement("h3");
-        title.textContent = `${index + 1}. ${clip.title}`;
-        const time = document.createElement("time");
-        time.textContent = `${formatTimestamp(clip.start)} – ${formatTimestamp(clip.end)}`;
-        top.append(title, time);
-        const score = document.createElement("div");
-        score.className = "clip-score";
-        score.textContent = `${clip.category} · Skor AI ${clip.score}/100`;
-        const reason = document.createElement("p");
-        reason.textContent = clip.reason || `Durasi ${clip.duration} detik`;
+      document.querySelector("#resultsTitle").textContent = "Klip hasil analisis";
+      document.querySelector("#resultCount").textContent = `${clips.length} klip`;
+      document.querySelector("#attach").hidden = true;
+      clipList.replaceChildren(...clips.map((clip, index) => {
+        const card = momentCard(clip, index);
         const link = document.createElement("a");
         link.className = "download";
         link.href = clip.url;
         link.download = "";
         link.textContent = "↓ Unduh MP4";
-        card.append(top, score, reason, link);
-        clipList.append(card);
-      }
+        card.append(link);
+        return card;
+      }));
       results.hidden = false;
     }
+
+    // Pemutar resmi YouTube: dipakai untuk membaca durasi dan memutar momen.
+    let playerPromise = null;
+    function youtubeId(value) {
+      try {
+        const url = new URL(value);
+        const host = url.hostname.toLowerCase();
+        let id = null;
+        if (host === "youtu.be") id = url.pathname.slice(1).split("/")[0];
+        else if (["youtube.com", "www.youtube.com", "m.youtube.com"].includes(host)) {
+          id = url.pathname === "/watch" ? url.searchParams.get("v") : url.pathname.match(/^\/(?:live|shorts|embed)\/([^/]+)/)?.[1];
+        }
+        return /^[A-Za-z0-9_-]{11}$/.test(id || "") ? id : null;
+      } catch {
+        return null;
+      }
+    }
+    function loadPlayer(videoId) {
+      document.querySelector("#ytFrame").hidden = false;
+      playerPromise ||= new Promise((resolve, reject) => {
+        const fail = () => { playerPromise = null; reject(new Error("Pemutar YouTube tidak dapat dimuat.")); };
+        const create = () => {
+          const player = new YT.Player("ytPlayer", {
+            videoId,
+            playerVars: { playsinline: 1 },
+            events: { onReady: () => resolve(player) }
+          });
+        };
+        if (window.YT?.Player) return create();
+        window.onYouTubeIframeAPIReady = create;
+        const script = document.createElement("script");
+        script.src = "https://www.youtube.com/iframe_api";
+        script.onerror = fail;
+        document.head.append(script);
+        setTimeout(fail, 15000);
+      });
+      return playerPromise;
+    }
+    async function youtubeDuration(videoId) {
+      const player = await loadPlayer(videoId);
+      player.mute();
+      player.loadVideoById(videoId);
+      // getDuration() baru terisi setelah metadata video dimuat.
+      for (let attempt = 0; attempt < 40; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 250));
+        const duration = player.getDuration();
+        if (duration > 0 && player.getVideoData().video_id === videoId) {
+          player.pauseVideo();
+          return duration;
+        }
+      }
+      player.pauseVideo();
+      return 0;
+    }
+    function parseDuration(value) {
+      if (!/^\d{1,5}(:\d{1,2}){0,2}$/.test(value.trim())) return 0;
+      return value.trim().split(":").reduce((total, part) => total * 60 + Number(part), 0);
+    }
+    async function durationFor(videoId) {
+      const field = document.querySelector("#durationField");
+      const manual = parseDuration(document.querySelector("#durationInput").value);
+      if (manual) return manual;
+      const detected = await youtubeDuration(videoId).catch(() => 0);
+      if (detected) return detected;
+      field.hidden = false;
+      throw new Error("Durasi video tidak terbaca otomatis. Isi durasinya lalu proses lagi.");
+    }
+    urlInput.addEventListener("input", () => {
+      document.querySelector("#durationInput").value = "";
+      document.querySelector("#durationField").hidden = true;
+    });
+    document.querySelector("#attach").addEventListener("submit", async event => {
+      event.preventDefault();
+      const file = document.querySelector("#attachFile").files[0];
+      const jobId = activeJobId;
+      if (!file || !jobId) return;
+      button.disabled = true;
+      try {
+        const body = new FormData();
+        body.append("video", file);
+        await uploadVideo(body, `/api/jobs/${encodeURIComponent(jobId)}/source`);
+        document.querySelector("#attach").hidden = true;
+        await watchJob(jobId);
+      } catch (error) {
+        showFailure(error.message);
+      } finally {
+        button.disabled = false;
+      }
+    });
   </script>
 </body>
 </html>
