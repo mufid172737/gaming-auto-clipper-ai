@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#080d19"><title>Gaming Auto Clipper AI</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#080d19;color:#eef4ff;font:16px/1.5 system-ui,sans-serif;padding:24px 14px}
+main{max-width:680px;margin:5vh auto}.card{background:#111b2d;border:1px solid #263752;border-radius:18px;padding:24px}
+h1{font-size:clamp(27px,7vw,38px);line-height:1.12;margin:0 0 10px}p{color:#aebbd0}
+input,button{width:100%;padding:14px;border-radius:10px;font:inherit;margin-top:10px}
+input{background:#091323;border:1px dashed #526b90;color:#fff}button{background:#37c8e8;border:0;color:#06121b;font-weight:750}
+button:disabled{opacity:.5}#status{white-space:pre-wrap;overflow-wrap:anywhere;min-height:26px}
+.clip{border-top:1px solid #2b3b55;padding:12px 0}.clip a{color:#56d8f2}.small{font-size:13px}
+</style></head>
+<body><main><section class="card">
+<h1>Gaming Auto Clipper AI</h1>
+<p>Unggah rekaman gameplay. AI akan mencari momen seru lalu membuat klip vertikal 9:16.</p>
+<form id="form"><label for="video">Pilih video gameplay (MP4, WEBM, MOV, MKV)</label>
+<input id="video" type="file" accept="video/mp4,video/webm,video/quicktime,video/x-matroska" required>
+<button id="go">Unggah & analisis otomatis</button></form>
+<p id="status" role="status"></p><div id="results"></div>
+<p class="small">Gunakan rekaman sendiri atau video yang kamu punya izin untuk olah. Video dikirim ke Gemini untuk dianalisis. Hasil sementara disimpan di server.</p>
+</section></main>
+<script>
+const form=document.querySelector("#form"),go=document.querySelector("#go"),status=document.querySelector("#status"),results=document.querySelector("#results");
+form.addEventListener("submit",async e=>{
+ e.preventDefault();const file=document.querySelector("#video").files[0];if(!file)return;
+ go.disabled=true;results.innerHTML="";status.textContent="Mengunggah video...";
+ try{
+  const fd=new FormData();fd.append("video",file);
+  let r=await fetch("/api/upload",{method:"POST",body:fd});let data=await r.json();if(!r.ok)throw Error(data.error);
+  status.textContent="Video diunggah. Memulai analisis AI...";
+  r=await fetch(`/api/jobs/${data.id}/process`,{method:"POST"});data=await r.json();if(!r.ok)throw Error(data.error);
+  let done=false;
+  while(!done){
+   await new Promise(resolve=>setTimeout(resolve,3000));
+   r=await fetch(`/api/jobs/${data.id}`);data=await r.json();if(!r.ok)throw Error(data.error);
+   status.textContent=`Status: ${data.status} — ${data.progress}%`;
+   if(data.status==="failed")throw Error(data.error);
+   done=data.status==="completed";
+  }
+  if(!data.clips.length){status.textContent="Selesai, tetapi AI tidak menemukan momen yang memenuhi kriteria.";return;}
+  status.textContent=`Selesai! ${data.clips.length} klip berhasil dibuat.`;
+  results.innerHTML=data.clips.map((c,i)=>`<div class="clip"><b>${i+1}. ${escapeHtml(c.title)}</b><p>${escapeHtml(c.reason)}<br>Durasi ${c.duration} detik (${c.start}s–${c.end}s)</p><a href="${c.url}" download>Unduh klip MP4</a></div>`).join("");
+ }catch(err){status.textContent="Gagal: "+err.message;}finally{go.disabled=false;}
+});
+function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+</script></body></html>
