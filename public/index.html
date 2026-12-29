@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#070b14">
+  <meta name="description" content="Ubah rekaman gameplay menjadi klip vertikal siap dibagikan dengan bantuan AI.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%23070b14'/%3E%3Cpath d='M15 34h10l7-15 8 27 6-12h5' fill='none' stroke='%2352e0f0' stroke-linecap='round' stroke-linejoin='round' stroke-width='5'/%3E%3C/svg%3E">
+  <title>Gaming Auto Clipper AI</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #070b14;
+      color: #eef4ff;
+      font-synthesis: none;
+      text-rendering: optimizeLegibility;
+      --muted: #9aa8bd;
+      --line: rgba(159, 185, 222, .16);
+      --cyan: #52e0f0;
+      --purple: #a38bff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      min-width: 320px;
+      min-height: 100vh;
+      margin: 0;
+      background:
+        radial-gradient(ellipse at 82% 0%, rgba(87, 67, 176, .2), transparent 34rem),
+        radial-gradient(ellipse at 6% 46%, rgba(20, 162, 193, .1), transparent 29rem),
+        #070b14;
+    }
+    button, input { font: inherit; }
+    .shell { width: min(100% - 32px, 1000px); margin: 0 auto; padding: 28px 0 56px; }
+    header { display: flex; align-items: center; gap: 12px; margin-bottom: 48px; }
+    .brand-mark {
+      display: grid; width: 42px; height: 42px; place-items: center; border: 1px solid rgba(82, 224, 240, .45);
+      border-radius: 13px; color: var(--cyan); background: rgba(82, 224, 240, .09); font-size: 20px;
+      box-shadow: 0 0 28px rgba(82, 224, 240, .1);
+    }
+    .brand { font-size: 14px; font-weight: 800; letter-spacing: .12em; text-transform: uppercase; }
+    .brand span { color: var(--cyan); }
+    .hero { max-width: 700px; margin: 0 auto 34px; text-align: center; }
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: 8px; padding: 7px 12px; border: 1px solid var(--line);
+      border-radius: 999px; background: rgba(17, 26, 43, .75); color: #c1ccdc; font-size: 12px; letter-spacing: .04em;
+    }
+    .pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 12px var(--cyan); }
+    h1 { margin: 20px 0 14px; font-size: clamp(36px, 8vw, 64px); line-height: 1.02; letter-spacing: -.055em; }
+    h1 span { color: var(--cyan); }
+    .hero p { max-width: 590px; margin: 0 auto; color: var(--muted); font-size: clamp(15px, 2.5vw, 18px); }
+    .panel {
+      overflow: hidden; border: 1px solid var(--line); border-radius: 22px;
+      background: linear-gradient(145deg, rgba(20, 31, 51, .96), rgba(11, 17, 29, .97));
+      box-shadow: 0 28px 90px rgba(0, 0, 0, .35);
+    }
+    .upload { padding: clamp(20px, 5vw, 40px); }
+    .drop-zone {
+      display: grid; min-height: 220px; place-items: center; padding: 24px; border: 1px dashed rgba(139, 165, 205, .42);
+      border-radius: 16px; background: rgba(7, 13, 24, .48); text-align: center; transition: .2s ease;
+    }
+    .drop-zone.dragging { border-color: var(--cyan); background: rgba(82, 224, 240, .08); }
+    .upload-icon {
+      display: grid; width: 54px; height: 54px; margin: 0 auto 13px; place-items: center; border-radius: 17px;
+      background: rgba(163, 139, 255, .13); color: #b6a5ff; font-size: 24px;
+    }
+    .drop-zone strong { display: block; font-size: 17px; }
+    .drop-zone p { margin: 6px 0 13px; color: var(--muted); font-size: 13px; }
+    .browse { color: var(--cyan); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+    #video { position: absolute; width: 1px; height: 1px; clip: rect(0, 0, 0, 0); overflow: hidden; }
+    .file-name { max-width: 100%; margin-top: 12px; overflow: hidden; color: #c7d3e6; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+    .controls { display: flex; align-items: center; gap: 16px; margin-top: 20px; }
+    .limits { flex: 1; color: var(--muted); font-size: 12px; }
+    .primary {
+      display: inline-flex; min-height: 48px; align-items: center; justify-content: center; gap: 9px; padding: 0 20px;
+      border: 0; border-radius: 12px; background: linear-gradient(100deg, #51e0f0, #9d8aff); color: #07101d;
+      font-weight: 800; cursor: pointer; transition: transform .18s ease, filter .18s ease;
+    }
+    .primary:hover:not(:disabled) { transform: translateY(-1px); filter: brightness(1.08); }
+    .primary:disabled { cursor: not-allowed; opacity: .58; }
+    .status-wrap { display: none; margin-top: 22px; padding: 17px; border: 1px solid var(--line); border-radius: 14px; background: rgba(5, 10, 19, .45); }
+    .status-wrap.visible { display: block; }
+    .status-line { display: flex; align-items: center; gap: 10px; font-size: 14px; font-weight: 650; }
+    #statusIcon { color: var(--cyan); }
+    #status[aria-live] { color: #c0cde0; }
+    progress { display: block; width: 100%; height: 7px; margin-top: 14px; overflow: hidden; border: 0; border-radius: 20px; background: #202b40; accent-color: var(--cyan); }
+    progress::-webkit-progress-bar { border-radius: 20px; background: #202b40; }
+    progress::-webkit-progress-value { border-radius: 20px; background: linear-gradient(90deg, #52e0f0, #a38bff); transition: width .3s ease; }
+    progress::-moz-progress-bar { border-radius: 20px; background: linear-gradient(90deg, #52e0f0, #a38bff); }
+    .results { margin-top: 28px; }
+    .results-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 14px; }
+    .results-heading h2 { margin: 0; font-size: 18px; }
+    .count { color: var(--muted); font-size: 12px; }
+    .clip-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 12px; }
+    .clip {
+      padding: 17px; border: 1px solid var(--line); border-radius: 15px; background: rgba(8, 14, 25, .65);
+    }
+    .clip-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+    .clip h3 { margin: 0; font-size: 15px; }
+    .clip time { flex: none; color: var(--cyan); font-size: 12px; }
+    .clip p { min-height: 38px; margin: 10px 0 14px; color: var(--muted); font-size: 13px; }
+    .download {
+      display: inline-flex; align-items: center; gap: 7px; padding: 8px 11px; border: 1px solid rgba(82, 224, 240, .32);
+      border-radius: 9px; color: var(--cyan); font-size: 13px; font-weight: 700; text-decoration: none;
+    }
+    .download:hover { background: rgba(82, 224, 240, .09); }
+    .notice { margin: 17px 0 0; color: #8593a9; font-size: 12px; line-height: 1.6; }
+    .error { color: #ff9aab !important; }
+    footer { padding-top: 22px; color: #718099; font-size: 11px; text-align: center; }
+    @media (max-width: 560px) {
+      .shell { width: min(100% - 22px, 1000px); padding-top: 17px; }
+      header { margin-bottom: 34px; }
+      .drop-zone { min-height: 190px; }
+      .controls { align-items: stretch; flex-direction: column; gap: 13px; }
+      .primary { width: 100%; }
+      .limits { text-align: center; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand-mark" aria-hidden="true">⌁</div>
+      <div class="brand">Clip<span>Forge</span> AI</div>
+    </header>
+    <main>
+      <section class="hero">
+        <div class="eyebrow"><span class="pulse"></span> AI-POWERED GAMEPLAY EDITOR</div>
+        <h1>Momen terbaikmu.<br><span>Siap jadi highlight.</span></h1>
+        <p>AI menemukan momen kill, clutch, comeback, team fight, kemenangan, dan kejadian lucu — lalu mengubahnya menjadi klip vertikal.</p>
+      </section>
+      <section class="panel upload" aria-label="Unggah video gameplay">
+        <form id="form">
+          <label class="drop-zone" id="dropZone" for="video">
+            <span>
+              <span class="upload-icon" aria-hidden="true">↑</span>
+              <strong>Letakkan video gameplay di sini</strong>
+              <p>atau <span class="browse">pilih file dari perangkat</span></p>
+              <span class="file-name" id="fileName">MP4, WEBM, MOV, atau MKV</span>
+            </span>
+          </label>
+          <input id="video" name="video" type="file" accept=".mp4,.webm,.mov,.mkv,video/mp4,video/webm,video/quicktime,video/x-matroska" required>
+          <div class="controls">
+            <span class="limits" id="limits">Maksimal 500 MB · Hasil MP4 vertikal 1080 × 1920</span>
+            <button class="primary" id="go" type="submit"><span aria-hidden="true">✦</span> Buat klip otomatis</button>
+          </div>
+        </form>
+        <div class="status-wrap" id="statusWrap">
+          <div class="status-line"><span id="statusIcon" aria-hidden="true">◌</span><span id="status" aria-live="polite">Menunggu video…</span></div>
+          <progress id="progress" max="100" value="0" aria-label="Progress pemrosesan video"></progress>
+        </div>
+        <section class="results" id="results" hidden aria-live="polite">
+          <div class="results-heading"><h2>Klip hasil analisis</h2><span class="count" id="clipCount"></span></div>
+          <div class="clip-list" id="clipList"></div>
+        </section>
+        <p class="notice">Video dikirim ke Gemini untuk dianalisis dan diproses di server ini. Hanya unggah rekaman milik sendiri atau yang izinnya kamu miliki. File video sumber dihapus setelah pemrosesan; klip hasil disimpan sementara di server.</p>
+      </section>
+    </main>
+    <footer>GAMING AUTO CLIPPER AI · Dibuat untuk momen yang layak ditonton ulang</footer>
+  </div>
+  <script>
+    const form = document.querySelector("#form");
+    const input = document.querySelector("#video");
+    const button = document.querySelector("#go");
+    const dropZone = document.querySelector("#dropZone");
+    const fileName = document.querySelector("#fileName");
+    const statusWrap = document.querySelector("#statusWrap");
+    const status = document.querySelector("#status");
+    const statusIcon = document.querySelector("#statusIcon");
+    const progress = document.querySelector("#progress");
+    const results = document.querySelector("#results");
+    const clipList = document.querySelector("#clipList");
+
+    input.addEventListener("change", () => {
+      fileName.textContent = input.files[0]?.name || "MP4, WEBM, MOV, atau MKV";
+    });
+    request("/api/health").then(health => {
+      document.querySelector("#limits").textContent = `Maksimal ${health.maxUploadMb} MB · Hasil MP4 vertikal 1080 × 1920`;
+    }).catch(() => {
+      document.querySelector("#limits").textContent = "Batas ukuran upload mengikuti konfigurasi server.";
+    });
+    for (const eventName of ["dragenter", "dragover"]) {
+      dropZone.addEventListener(eventName, event => {
+        event.preventDefault();
+        dropZone.classList.add("dragging");
+      });
+    }
+    for (const eventName of ["dragleave", "drop"]) {
+      dropZone.addEventListener(eventName, event => {
+        event.preventDefault();
+        dropZone.classList.remove("dragging");
+      });
+    }
+    dropZone.addEventListener("drop", event => {
+      const file = event.dataTransfer.files[0];
+      if (!file) return;
+      const transfer = new DataTransfer();
+      transfer.items.add(file);
+      input.files = transfer.files;
+      input.dispatchEvent(new Event("change"));
+    });
+
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      const file = input.files[0];
+      if (!file) return;
+      button.disabled = true;
+      results.hidden = true;
+      clipList.replaceChildren();
+      statusWrap.classList.add("visible");
+      setStatus("Mengunggah video…", 2);
+
+      try {
+        const body = new FormData();
+        body.append("video", file);
+        const uploaded = await uploadVideo(body);
+        setStatus("Video diterima · menyiapkan analisis AI…", 8);
+
+        await request(`/api/jobs/${encodeURIComponent(uploaded.id)}/process`, { method: "POST" });
+        let job;
+        do {
+          await new Promise(resolve => setTimeout(resolve, 1800));
+          job = await request(`/api/jobs/${encodeURIComponent(uploaded.id)}`);
+          setStatus(progressLabel(job), job.progress);
+          if (job.status === "failed") throw new Error(job.error || "Pemrosesan video gagal.");
+        } while (job.status !== "completed");
+
+        if (!job.clips.length) {
+          setStatus("Selesai, tetapi AI tidak menemukan momen yang cukup jelas untuk dijadikan klip.", 100);
+          statusIcon.textContent = "✓";
+          return;
+        }
+        showClips(job.clips);
+        setStatus(`Selesai · ${job.clips.length} klip siap diunduh.`, 100);
+        statusIcon.textContent = "✓";
+      } catch (error) {
+        setStatus(error.message || "Terjadi kesalahan saat memproses video.", progress.value);
+        status.classList.add("error");
+        statusIcon.textContent = "!";
+      } finally {
+        button.disabled = false;
+      }
+    });
+
+    async function request(url, options) {
+      let response;
+      try {
+        response = await fetch(url, options);
+      } catch {
+        throw new Error("Tidak dapat terhubung ke server. Periksa koneksi lalu coba lagi.");
+      }
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `Permintaan gagal (${response.status}).`);
+      return data;
+    }
+    function uploadVideo(body) {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", "/api/upload");
+        xhr.upload.addEventListener("progress", event => {
+          if (!event.lengthComputable) return;
+          const ratio = event.loaded / event.total;
+          setStatus(`Mengunggah video… ${Math.round(ratio * 100)}%`, 2 + ratio * 6);
+        });
+        xhr.addEventListener("load", () => {
+          let data = {};
+          try { data = JSON.parse(xhr.responseText); } catch {}
+          if (xhr.status < 200 || xhr.status >= 300) {
+            reject(new Error(data.error || `Upload gagal (${xhr.status}).`));
+          } else {
+            resolve(data);
+          }
+        });
+        xhr.addEventListener("error", () => reject(new Error("Upload gagal. Periksa koneksi lalu coba lagi.")));
+        xhr.send(body);
+      });
+    }
+    function setStatus(message, value) {
+      status.classList.remove("error");
+      status.textContent = message;
+      progress.value = Math.max(0, Math.min(100, Number(value) || 0));
+      statusIcon.textContent = "◌";
+    }
+    function progressLabel(job) {
+      if (job.progress < 15) return "Menyiapkan video untuk analisis…";
+      if (job.progress < 40) return "Gemini sedang menonton dan menganalisis gameplay…";
+      if (job.progress < 60) return "Memilih momen terbaik…";
+      return "Memotong dan mengonversi klip vertikal…";
+    }
+    function showClips(clips) {
+      document.querySelector("#clipCount").textContent = `${clips.length} klip`;
+      for (const [index, clip] of clips.entries()) {
+        const card = document.createElement("article");
+        card.className = "clip";
+        const top = document.createElement("div");
+        top.className = "clip-top";
+        const title = document.createElement("h3");
+        title.textContent = `${index + 1}. ${clip.title}`;
+        const time = document.createElement("time");
+        time.textContent = `${clip.start}s – ${clip.end}s`;
+        top.append(title, time);
+        const reason = document.createElement("p");
+        reason.textContent = clip.reason || `Durasi ${clip.duration} detik`;
+        const link = document.createElement("a");
+        link.className = "download";
+        link.href = clip.url;
+        link.download = "";
+        link.textContent = "↓ Unduh MP4";
+        card.append(top, reason, link);
+        clipList.append(card);
+      }
+      results.hidden = false;
+    }
+  </script>
+</body>
+</html>
