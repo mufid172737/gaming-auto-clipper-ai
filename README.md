@@ -5,7 +5,7 @@ Editor highlight gameplay berbasis Gemini untuk mengunggah video atau menganalis
 ## Alur analisis
 
 1. Memvalidasi file atau URL video. Tautan harus HTTPS dan dari platform yang didukung atau berakhiran `.mp4`; kredensial, port khusus, alamat IP langsung, dan semua alamat IPv4/IPv6 nonpublik ditolak.
-2. Mengunduh sumber URL dengan `yt-dlp` melalui proxy egress terbatas ke HTTPS dan alamat publik, ke disk sementara; video tidak dimuat penuh ke RAM.
+2. Mengunduh sumber URL dengan `yt-dlp` melalui proxy egress terbatas ke HTTPS dan alamat publik, ke disk sementara; video tidak dimuat penuh ke RAM. Format hingga 1080p diutamakan (sisi terpendek), dengan audio AAC bila tersedia.
 3. Membaca durasi dan metadata dengan FFprobe.
 4. Membagi timeline menjadi segmen 300 detik dengan overlap 30 detik secara default. Semua waktu dari detik 0 sampai durasi terakhir mendapat cakupan.
 5. Mengirim setiap segmen ke Gemini secara bergantian. Video visual disampling 2 FPS dan audio disertakan; sampai dua kandidat berintensitas tinggi per segmen mendapat pemeriksaan fokus ulang pada 4 FPS.
@@ -17,9 +17,9 @@ Progres dihitung dari persentase unduhan aktual, jumlah segmen yang selesai, dan
 
 ## Persyaratan
 
-- Node.js 20 atau lebih baru.
+- Node.js 22 atau lebih baru (juga dipakai yt-dlp sebagai runtime JavaScript).
 - FFmpeg dengan encoder `libx264` dan FFprobe.
-- `yt-dlp` versi 2026.12.12 (dipasang oleh Docker) untuk sumber URL; upload file tidak memerlukannya.
+- `yt-dlp[default]` versi 2026.12.12, termasuk `yt-dlp-ejs` (dipasang oleh Docker), untuk sumber URL; upload file tidak memerlukannya. Instalasi lokal: `pip install "yt-dlp[default]==2026.12.12"`.
 - Gemini API key dan koneksi keluar ke Gemini Files API/model.
 - Disk writable untuk video, file segmen sementara, job, dan klip hasil.
 
@@ -40,6 +40,11 @@ npm start
 ```
 
 Pastikan `ffmpeg`, `ffprobe`, dan `yt-dlp` tersedia melalui `PATH`, atau tetapkan path eksplisit pada environment. Buka `http://localhost:3000`. Endpoint `/api/health` menunjukkan kemampuan runtime tanpa mengembalikan API key.
+
+## Keterbatasan unduhan
+
+- YouTube dapat meminta verifikasi bot untuk IP server cloud. Aplikasi menampilkan penyebabnya dan tidak mencoba melewatinya (tanpa cookies, CAPTCHA solver, atau sejenisnya). Gunakan unggah file sebagai alternatif.
+- Selama penggabungan video dan audio, pemantau disk ikut menghitung file sementara hasil gabungan, sehingga sumber yang lebih besar dari sekitar separuh `MAX_SOURCE_GB` dapat dihentikan.
 
 ## Environment dan batas sumber daya
 
@@ -75,7 +80,7 @@ docker run --rm -p 3000:3000 \
   gaming-auto-clipper-ai
 ```
 
-Container memasang FFmpeg/FFprobe dan `yt-dlp`, menggunakan Node 20, serta menjalankan proses sebagai user non-root. Jangan memasukkan `.env` atau API key ke image. Volume lokal dibutuhkan agar job dan progress dapat dilanjutkan setelah restart; tanpa persistent storage, file hilang ketika instance diganti. Untuk banyak replica atau antrean lintas-instance, backend ini perlu storage dan queue bersama—implementasi sekarang memang dibatasi untuk satu instance.
+Container memasang FFmpeg/FFprobe dan `yt-dlp`, menggunakan Node 22, serta menjalankan proses sebagai user non-root. Jangan memasukkan `.env` atau API key ke image. Volume lokal dibutuhkan agar job dan progress dapat dilanjutkan setelah restart; tanpa persistent storage, file hilang ketika instance diganti. Untuk banyak replica atau antrean lintas-instance, backend ini perlu storage dan queue bersama—implementasi sekarang memang dibatasi untuk satu instance.
 
 ## API
 

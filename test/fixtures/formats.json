@@ -1,0 +1,13 @@
+{
+  "id": "fixture00000", "title": "Fixture", "duration": 60,
+  "extractor": "youtube", "extractor_key": "Youtube",
+  "webpage_url": "https://www.youtube.com/watch?v=fixture00000",
+  "formats": [
+    { "format_id": "audio-opus", "url": "https://example.invalid/a", "ext": "webm", "vcodec": "none", "acodec": "opus", "abr": 160 },
+    { "format_id": "audio-aac", "url": "https://example.invalid/b", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 128 },
+    { "format_id": "v720", "url": "https://example.invalid/c", "ext": "mp4", "vcodec": "avc1.4d401f", "acodec": "none", "width": 1280, "height": 720 },
+    { "format_id": "v1080", "url": "https://example.invalid/d", "ext": "mp4", "vcodec": "avc1.64002a", "acodec": "none", "width": 1920, "height": 1080 },
+    { "format_id": "v1440", "url": "https://example.invalid/e", "ext": "webm", "vcodec": "vp9", "acodec": "none", "width": 2560, "height": 1440 },
+    { "format_id": "v2160", "url": "https://example.invalid/f", "ext": "webm", "vcodec": "vp9", "acodec": "none", "width": 3840, "height": 2160 }
+  ]
+}
